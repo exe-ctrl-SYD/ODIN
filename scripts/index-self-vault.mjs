@@ -470,7 +470,7 @@ function main() {
         targetNuid: node.nuid,
         relationshipType: 'anchors',
         direction: 'forward',
-        axis: 'composition',
+        axis: 'compositional',
         weightMilli: 1000,
       });
     }
@@ -482,7 +482,7 @@ function main() {
         targetNuid: tgt,
         relationshipType: 'depends_on',
         direction: 'forward',
-        axis: 'composition',
+        axis: 'compositional',
         weightMilli: 1000,
       });
     }
@@ -531,7 +531,7 @@ function main() {
         targetNuid,
         relationshipType: 'contains',
         direction: 'forward',
-        axis: 'composition',
+        axis: 'compositional',
         weightMilli: 900,
       });
       attachedModules += 1;
@@ -547,7 +547,7 @@ function main() {
           targetNuid,
           relationshipType: 'contains',
           direction: 'forward',
-          axis: 'composition',
+          axis: 'compositional',
           weightMilli: 950,
         });
       }
@@ -619,7 +619,7 @@ function main() {
             targetNuid: rootSectionNuid,
             relationshipType: 'part_of',
             direction: 'forward',
-            axis: 'composition',
+            axis: 'compositional',
             weightMilli: 800,
           });
         }
@@ -678,6 +678,10 @@ function main() {
           liveSpilledNuids.add(card.nuid);
           const res = blobStore.spillIfChanged(card.nuid, card.content);
           if (res.spilled) spilledBodies += 1;
+          card.fields = { ...(card.fields ?? {}), contentRef: res.meta.contentRef };
+          card.content = '';
+        } else if (typeof card.fields?.contentRef === 'string' && blobStore.has(card.nuid)) {
+          liveSpilledNuids.add(card.nuid);
         }
       }
       const preCompactStats = blobStore.getStats();
@@ -685,6 +689,13 @@ function main() {
         const compacted = blobStore.compact({ liveNuids: liveSpilledNuids });
         blobCompacted = true;
         blobPruned = compacted.prunedCount;
+        for (const nuid of liveSpilledNuids) {
+          const card = world.cards.get(nuid);
+          const meta = blobStore.getMeta(nuid);
+          if (card && meta) {
+            card.fields = { ...(card.fields ?? {}), contentRef: meta.contentRef };
+          }
+        }
       }
       blobStats = blobStore.getStats();
     }
@@ -945,11 +956,22 @@ export function persistVorIndexToVault(options) {
           liveSpilledNuids.add(card.nuid);
           const res = blobStore.spillIfChanged(card.nuid, card.content);
           if (res.spilled) spilledBodies += 1;
+          card.fields = { ...(card.fields ?? {}), contentRef: res.meta.contentRef };
+          card.content = '';
+        } else if (typeof card.fields?.contentRef === 'string' && blobStore.has(card.nuid)) {
+          liveSpilledNuids.add(card.nuid);
         }
       }
       const preCompactStats = blobStore.getStats();
       if (preCompactStats.staleEntries > 0 || preCompactStats.indexedCount > liveSpilledNuids.size) {
         blobStore.compact({ liveNuids: liveSpilledNuids });
+        for (const nuid of liveSpilledNuids) {
+          const card = world.cards.get(nuid);
+          const meta = blobStore.getMeta(nuid);
+          if (card && meta) {
+            card.fields = { ...(card.fields ?? {}), contentRef: meta.contentRef };
+          }
+        }
       }
     }
 

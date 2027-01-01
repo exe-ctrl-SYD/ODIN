@@ -49,7 +49,7 @@ test('Wave4 #1 (W4-04): BFS transitive header escalation and incremental <=3% re
     writeFile(path.join(repo, 'sub/include/leaf.h'), 'int leaf_val(void);\n');
     writeFile(path.join(repo, 'sub/include/mid.h'), '#include "leaf.h"\nint mid_val(void);\n');
     writeFile(path.join(repo, 'sub/src/user.c'), '#include "../include/mid.h"\nint use_mid(void) { return leaf_val() + mid_val(); }\n');
-    for (let i = 0; i < 37; i += 1) {
+    for (let i = 0; i < 45; i += 1) {
       const fns = [];
       for (let j = 0; j < 10; j += 1) {
         fns.push(`int mod_fn_${i}_${j}(int x) { return x + ${i * 10 + j}; }`);

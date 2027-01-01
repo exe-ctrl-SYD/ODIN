@@ -10,6 +10,11 @@ export interface BlobBodyMeta {
   byteLen: number;
   charLen: number;
   summary: string;
+  contentRef: string;
+}
+
+export function formatOdrerirContentRef(nuid: string, byteLen: number, offset: number): string {
+  return `odrerir:${nuid}:${byteLen}:${offset}`;
 }
 
 export interface OdrerirBlobStoreOptions {
@@ -124,6 +129,7 @@ export class OdrerirBlobStore {
                     byteLen: lineByteLen,
                     charLen: parsed.content.length,
                     summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
+                    contentRef: formatOdrerirContentRef(parsed.nuid, lineByteLen, lineStartOffset),
                   });
                   this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
                 }
@@ -155,6 +161,7 @@ export class OdrerirBlobStore {
                 byteLen: leftover.length,
                 charLen: parsed.content.length,
                 summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
+                contentRef: formatOdrerirContentRef(parsed.nuid, leftover.length, lineStartOffset),
               });
               this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
             }
@@ -185,11 +192,13 @@ export class OdrerirBlobStore {
       fs.closeSync(fd);
     }
 
+    const byteLen = lineBuf.length - 1;
     const meta: BlobBodyMeta = {
       offset,
-      byteLen: lineBuf.length - 1,
+      byteLen,
       charLen: cleanContent.length,
       summary: cleanContent.slice(0, 160).replace(/\s+/g, ' ').trim(),
+      contentRef: formatOdrerirContentRef(nuid, byteLen, offset),
     };
     this.index.set(nuid, meta);
     this.contentHashByNuid.set(nuid, hashBlobContent(cleanContent));
@@ -299,11 +308,13 @@ export class OdrerirBlobStore {
         if (body === null) continue;
         const lineBuf = Buffer.from(`${JSON.stringify({ nuid, content: body })}\n`, 'utf8');
         fs.writeSync(fdOut, lineBuf, 0, lineBuf.length, null);
+        const byteLen = lineBuf.length - 1;
         nextIndex.set(nuid, {
           offset: cursor,
-          byteLen: lineBuf.length - 1,
+          byteLen,
           charLen: body.length,
           summary: body.slice(0, 160).replace(/\s+/g, ' ').trim(),
+          contentRef: formatOdrerirContentRef(nuid, byteLen, cursor),
         });
         nextHashes.set(nuid, hashBlobContent(body));
         cursor += lineBuf.length;

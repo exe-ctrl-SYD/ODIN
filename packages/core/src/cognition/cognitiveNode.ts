@@ -5,14 +5,15 @@ import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
 import { evaluateCondition } from '../lorescript/loreScriptCondition';
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
 import { parseLoreScript } from '../lorescript/parseLoreScript';
-import type {
-  ContainmentAxis,
-  CoreCardRecord,
-  CoreLinkRecord,
-  CoreNodeBoundary,
-  EdgeDirection,
-  FieldVisibility,
-  NodeContainmentState,
+import {
+  normalizeContainmentAxis,
+  type ContainmentAxis,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type CoreNodeBoundary,
+  type EdgeDirection,
+  type FieldVisibility,
+  type NodeContainmentState,
 } from '../persistence/store';
 import {
   defaultPermsForBoundaryState,
@@ -479,14 +480,7 @@ export function compileLoreScriptEdges(
           : FIXED_SCALE;
       const rawAxis = (attrs?.axis ?? tok.axis ?? '').trim().toLowerCase();
       const axis: ContainmentAxis =
-        rawAxis === 'spatial' ||
-        rawAxis === 'taxonomic' ||
-        rawAxis === 'compositional' ||
-        rawAxis === 'scope' ||
-        rawAxis === 'causal' ||
-        rawAxis === 'associative'
-          ? rawAxis
-          : classifyEdgeVerbToAxis(tok.relType);
+        normalizeContainmentAxis(rawAxis) ?? classifyEdgeVerbToAxis(tok.relType);
 
       const direction = tok.direction;
       const arrow: '>>' | '<<' | '<< >>' =
@@ -725,7 +719,7 @@ export class FractalTopologyIndex {
     const cleanTgt = input.target.trim();
     if (!cleanSrc || !cleanTgt) return false;
 
-    const axis = input.axis ?? classifyEdgeVerbToAxis(input.relType);
+    const axis = normalizeContainmentAxis(input.axis) ?? classifyEdgeVerbToAxis(input.relType);
     const axisCode = AXIS_TO_CODE[axis];
     const dir: EdgeDirection = input.direction ?? 'forward';
     const dirCode = dir === 'bidirectional' ? 2 : dir === 'reverse' ? 1 : 0;

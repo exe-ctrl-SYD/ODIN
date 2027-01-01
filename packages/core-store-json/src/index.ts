@@ -5177,6 +5177,7 @@ export function unmountKnowledgeCartridgeFromWorld(params: {
 
 export {
   OdrerirBlobStore,
+  formatOdrerirContentRef,
   readTailLinesSync,
   rotateLogIfLarge,
   appendVaultWalDelta,

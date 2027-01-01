@@ -211,6 +211,18 @@ export const CONTAINMENT_AXES = [
 
 export type ContainmentAxis = (typeof CONTAINMENT_AXES)[number];
 
+/** Canonical containment axis alias normalizer (maps legacy `'composition'` to `'compositional'`). */
+export function normalizeContainmentAxis(rawAxis?: string | null): ContainmentAxis | undefined {
+  if (typeof rawAxis !== 'string') return undefined;
+  const clean = rawAxis.trim().toLowerCase();
+  if (!clean) return undefined;
+  if (clean === 'composition') return 'compositional';
+  if ((CONTAINMENT_AXES as readonly string[]).includes(clean)) {
+    return clean as ContainmentAxis;
+  }
+  return undefined;
+}
+
 export type EdgeDirection = 'forward' | 'reverse' | 'bidirectional';
 
 export type NodeContainmentState = 'open' | 'sealed' | 'isolated' | 'breached' | 'abstract';

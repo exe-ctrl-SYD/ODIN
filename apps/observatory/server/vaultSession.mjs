@@ -1140,7 +1140,7 @@ export function getWorkspaceOdrerirBlobStore() {
 
 export function getHydratedCardContent(card) {
   if (!card) return '';
-  if (card.fields?.odin_body_spilled === 'true') {
+  if (card.fields?.odin_body_spilled === 'true' || typeof card.fields?.contentRef === 'string') {
     const full = getWorkspaceOdrerirBlobStore().read(card.nuid);
     if (typeof full === 'string' && full.length > 0) return full;
   }
@@ -1148,7 +1148,7 @@ export function getHydratedCardContent(card) {
 }
 
 export function hydrateCardRecord(card) {
-  if (!card || card.fields?.odin_body_spilled !== 'true') return card;
+  if (!card || (card.fields?.odin_body_spilled !== 'true' && typeof card.fields?.contentRef !== 'string')) return card;
   const full = getHydratedCardContent(card);
   if (!full || full === card.content) return card;
   const nextFields = { ...(card.fields ?? {}) };

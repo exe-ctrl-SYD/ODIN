@@ -45,12 +45,17 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function parseMaxFilesFlag(raw, fallback) {
-  if (raw === undefined) return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || Math.trunc(n) < 1) {
-    throw new Error(`Invalid --max-files value "${String(raw)}". Expected a positive integer.`);
+  if (raw === undefined) return { ok: true, value: fallback };
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (!text || !Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_FLAG_VALUE',
+      error: `Invalid --max-files value "${String(raw)}". Expected a positive integer.`,
+    };
   }
-  return Math.trunc(n);
+  return { ok: true, value: n };
 }
 
 function parsePositiveIntFlagStrict(flagName, raw) {
@@ -361,7 +366,13 @@ async function main() {
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+    const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+    if (!maxFilesParsed.ok) {
+      console.error(JSON.stringify(maxFilesParsed, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const maxFiles = maxFilesParsed.value;
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
       ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
@@ -443,7 +454,13 @@ async function main() {
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = parseMaxFilesFlag(flags['max-files'], 500);
+    const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], 500);
+    if (!maxFilesParsed.ok) {
+      console.error(JSON.stringify(maxFilesParsed, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const maxFiles = maxFilesParsed.value;
     const includeTests = flags['no-tests'] !== '1';
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
@@ -591,6 +608,21 @@ async function main() {
         process.exitCode = 1;
         return;
       }
+      if (!isValidCliSubsystemId(subsystemId)) {
+        console.error(
+          JSON.stringify(
+            {
+              ok: false,
+              errorCode: 'INVALID_SUBSYSTEM_ID',
+              error: `Invalid subsystem cartridge id: "${String(subsystemId)}"`,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
       const includeRoots = flags['include-roots']
         ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -600,7 +632,13 @@ async function main() {
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const volOpts = parseVolumeBudgetFlags(flags);
       if (!volOpts.ok) {
         console.error(JSON.stringify(volOpts, null, 2));
@@ -649,10 +687,19 @@ async function main() {
       const rawJobs = flags.jobs !== undefined ? Number(flags.jobs) : 1;
       const maxJobs = Math.min(16, Math.max(1, os.cpus().length || 4));
       const jobs = Number.isFinite(rawJobs) ? Math.max(1, Math.min(maxJobs, Math.trunc(rawJobs))) : 1;
+      const includeExcludedDirs = flags['include-excluded-dirs']
+        ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const volOpts = parseVolumeBudgetFlags(flags);
       if (!volOpts.ok) {
         console.error(JSON.stringify(volOpts, null, 2));
@@ -685,6 +732,14 @@ async function main() {
       let nextIdx = 0;
 
       const runOne = async (spec) => {
+        if (!isValidCliSubsystemId(spec.subsystemId)) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_SUBSYSTEM_ID',
+            subsystemId: spec.subsystemId,
+            error: `Invalid subsystem cartridge id: "${String(spec.subsystemId)}"`,
+          };
+        }
         if (spec.missingIncludeRoot) {
           console.error(`Error [MISSING_ROOT]: subsystem "${spec.subsystemId}" declared missing root(s): ${spec.missingIncludeRoot}`);
           return {
@@ -702,6 +757,7 @@ async function main() {
               outDir: resolvedOutDir,
               includeTests: flags['no-tests'] !== '1',
               ...(spec.includeRoots.length > 0 ? { includeRoots: spec.includeRoots } : {}),
+              ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
               ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
               ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
               ...(spec.maxFiles !== undefined ? { maxFiles: spec.maxFiles } : maxFiles !== undefined ? { maxFiles } : {}),
@@ -731,6 +787,9 @@ async function main() {
           '--include-roots',
           spec.includeRoots.join(','),
         ];
+        if (includeExcludedDirs && includeExcludedDirs.length > 0) {
+          workerArgs.push('--include-excluded-dirs', includeExcludedDirs.join(','));
+        }
         if (flags['no-tests'] === '1') workerArgs.push('--no-tests');
         if (flags['follow-includes'] === '1') workerArgs.push('--follow-includes');
         if (includeSearchPaths && includeSearchPaths.length > 0) {
@@ -831,7 +890,13 @@ async function main() {
       }
       const resolvedOutDir = path.resolve(dirArg);
       const allowMissing = flags['allow-missing'] === '1';
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;

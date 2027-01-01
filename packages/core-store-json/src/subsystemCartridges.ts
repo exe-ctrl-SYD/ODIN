@@ -2624,13 +2624,13 @@ function writeCatalogJsonStreaming(
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   assertCatalogPathNotSymlink(resolved);
 
-  const shellJson = JSON.stringify(catalogShell, null, 2);
-  const marker = '\n  "symbols": {},\n';
+  const shellJson = JSON.stringify(catalogShell);
+  const marker = '"symbols":{}';
   const markerIdx = shellJson.lastIndexOf(marker);
   if (markerIdx === -1) {
     throw new Error(`Catalog shell missing expected symbols placeholder for ${resolved}`);
   }
-  const prefix = shellJson.slice(0, markerIdx + 1);
+  const prefix = shellJson.slice(0, markerIdx);
   const suffix = shellJson.slice(markerIdx + marker.length);
 
   const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++catalogTmpSeq}`;
@@ -2657,9 +2657,9 @@ function writeCatalogJsonStreaming(
     assertCatalogPathNotSymlink(tmpPath);
     pushStr(prefix);
     if (symbolMap.size === 0) {
-      pushStr('  "symbols": {},\n');
+      pushStr('"symbols":{}');
     } else {
-      pushStr('  "symbols": {\n');
+      pushStr('"symbols":{');
       const sortedKeys = Array.from(symbolMap.keys()).sort(compareCodeUnit);
       for (let kIdx = 0; kIdx < sortedKeys.length; kIdx += 1) {
         const key = sortedKeys[kIdx];
@@ -2673,25 +2673,24 @@ function writeCatalogJsonStreaming(
             return compareCodeUnit(a.nuid, b.nuid);
           });
         }
-        pushStr(`    ${JSON.stringify(key)}: [\n`);
+        if (kIdx > 0) pushStr(',');
+        pushStr(`${JSON.stringify(key)}:[`);
         const count = list ? list.length : 1;
         for (let eIdx = 0; eIdx < count; eIdx += 1) {
           const entry = list ? list[eIdx] : (raw as SubsystemCartridgeSymbolEntry);
-          const trailingComma = eIdx + 1 < count ? ',' : '';
           const extraFlags =
-            (entry.isStatic === true ? `,\n        "isStatic": true` : '') +
-            (entry.visibility ? `,\n        "visibility": ${JSON.stringify(entry.visibility)}` : '') +
-            (entry.qualifiedName ? `,\n        "qualifiedName": ${JSON.stringify(entry.qualifiedName)}` : '') +
-            (entry.exported === false ? `,\n        "exported": false` : '');
+            (entry.isStatic === true ? `,"isStatic":true` : '') +
+            (entry.visibility ? `,"visibility":${JSON.stringify(entry.visibility)}` : '') +
+            (entry.qualifiedName ? `,"qualifiedName":${JSON.stringify(entry.qualifiedName)}` : '') +
+            (entry.exported === false ? `,"exported":false` : '');
           pushStr(
-            `      {\n        "nuid": ${JSON.stringify(entry.nuid)},\n        "filePath": ${JSON.stringify(entry.filePath)},\n        "shard": ${JSON.stringify(entry.shard)}${extraFlags}\n      }${trailingComma}\n`,
+            `${eIdx > 0 ? ',' : ''}{"nuid":${JSON.stringify(entry.nuid)},"filePath":${JSON.stringify(entry.filePath)},"shard":${JSON.stringify(entry.shard)}${extraFlags}}`,
           );
         }
-        const keyComma = kIdx + 1 < sortedKeys.length ? ',' : '';
-        pushStr(`    ]${keyComma}\n`);
+        pushStr(']');
       }
       sortedKeys.length = 0;
-      pushStr('  },\n');
+      pushStr('}');
     }
     pushStr(suffix);
     pushStr('\n');

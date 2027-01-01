@@ -13,15 +13,16 @@ import { FIXED_SCALE, compareCodeUnit } from '../kernel/fixedMath';
 import { canonicalizeJson, stableJsonStringify } from '../kernel/canonicalJson';
 import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
 import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
-import type {
-  ContainmentAxis,
-  CoreCardRecord,
-  CoreFieldMeta,
-  CoreLinkRecord,
-  CoreNodeBoundary,
-  EdgeDirection,
-  FieldVisibility,
-  NodeContainmentState,
+import {
+  normalizeContainmentAxis,
+  type ContainmentAxis,
+  type CoreCardRecord,
+  type CoreFieldMeta,
+  type CoreLinkRecord,
+  type CoreNodeBoundary,
+  type EdgeDirection,
+  type FieldVisibility,
+  type NodeContainmentState,
 } from '../persistence/store';
 import {
   LID_INDEX_STATUSES,
@@ -889,7 +890,8 @@ export function extractCognitiveNode(
     if (!srcSelf && !tgtSelf) continue;
 
     const dir: EdgeDirection = link.direction ?? (link.isBidirectional ? 'bidirectional' : 'forward');
-    const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+    const axis: ContainmentAxis =
+      normalizeContainmentAxis(link.axis) ?? classifyEdgeVerbToAxis(link.relationshipType);
     const relNorm = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
     const isInv = INVERTED_CONTAINMENT_VERBS.has(relNorm);
     const isHier = HIERARCHICAL_CONTAINMENT_VERBS.has(relNorm) || isInv;
