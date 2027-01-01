@@ -942,6 +942,9 @@ export function computeCanonPushDiff(
         fieldMeta: incoming.fieldMeta ? { ...incoming.fieldMeta } : undefined,
         selfUnawareFields: incoming.selfUnawareFields ? [...incoming.selfUnawareFields] : undefined,
         parentPlaceNuid: incoming.parentPlaceNuid ?? null,
+        ...(incoming.parentContainerId !== undefined
+          ? { parentContainerId: incoming.parentContainerId }
+          : {}),
         factionId: incoming.factionId ?? null,
         utilities: incoming.utilities ? { ...incoming.utilities } : undefined,
         ...(incoming.boundary !== undefined ? { boundary: { ...incoming.boundary } } : {}),
@@ -1302,6 +1305,11 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
             payload.parentPlaceNuid !== undefined
               ? (payload.parentPlaceNuid as string | null)
               : existing?.parentPlaceNuid ?? null,
+          ...(payload.parentContainerId !== undefined
+            ? { parentContainerId: payload.parentContainerId as string | null }
+            : existing?.parentContainerId !== undefined
+              ? { parentContainerId: existing.parentContainerId }
+              : {}),
           factionId:
             payload.factionId !== undefined ? (payload.factionId as string | null) : existing?.factionId ?? null,
           utilities: (payload.utilities as Record<string, number> | undefined) ?? existing?.utilities,
@@ -1405,6 +1413,9 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
           fields: patch.fields ? { ...patch.fields } : {},
           ...(patch.fieldMeta ? { fieldMeta: cloneFieldMetaRecord(patch.fieldMeta) } : {}),
           parentPlaceNuid: patch.parentPlaceNuid ?? null,
+          ...(patch.parentContainerId !== undefined
+            ? { parentContainerId: patch.parentContainerId }
+            : {}),
           factionId: patch.factionId ?? null,
           utilities: patch.utilities ? { ...patch.utilities } : undefined,
           ...(patch.boundary !== undefined ? { boundary: { ...patch.boundary } } : {}),
@@ -2028,6 +2039,9 @@ export function serializeWorldProjection(state: CoreWorldState): string {
       ...(card.components !== undefined ? { components: card.components } : {}),
       ...(card.selfUnawareFields ? { selfUnawareFields: [...card.selfUnawareFields] } : {}),
       parentPlaceNuid: card.parentPlaceNuid ?? null,
+      ...(card.parentContainerId !== undefined
+        ? { parentContainerId: card.parentContainerId }
+        : {}),
       factionId: card.factionId ?? null,
       ...(card.utilities ? { utilities: { ...card.utilities } } : {}),
       version: card.version,

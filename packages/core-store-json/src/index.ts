@@ -7,6 +7,11 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { appendVaultWalDeltas, forEachJsonlLineChunked } from './odrerirBlobStore.js';
+import {
+  CARD_ENVELOPE_VERSION,
+  compactCardForPersistence,
+  hydratePersistedCard,
+} from './compactCardCodec.js';
 import { isDerivedCartridgeCard, isDerivedCartridgeLink } from './subsystemCartridges.js';
 import {
   CATALOG_V2,
@@ -3073,6 +3078,7 @@ export function loadYggdrasilLexiconFromDisk(filePath: string): YggdrasilLexicon
 
 export interface WorldVaultSnapshot {
   version: 1;
+  cardEnvelopeVersion?: number;
   savedAt: string;
   worldId: string;
   tick: number;
@@ -3416,7 +3422,7 @@ function replayVaultCheckpointsOntoSnapshot(
   const applyCheckpointRecord = (rec: LegacyCheckpointRecord): void => {
     if (rec.op === 'card' && rec.card?.nuid) {
       ensureContainers();
-      cardByNuid!.set(rec.card.nuid, rec.card);
+      cardByNuid!.set(rec.card.nuid, hydratePersistedCard(rec.card));
       appliedCount += 1;
     } else if (rec.op === 'del' && rec.nuid) {
       ensureContainers();
@@ -3493,7 +3499,7 @@ function writeCompactWorldDirectAtomicSync(
     const savedAt = new Date().toISOString();
     fs.writeSync(
       fd,
-      `{"version":1,"savedAt":${JSON.stringify(savedAt)},"worldId":${JSON.stringify(world.worldId)},"tick":${JSON.stringify(world.tick)},"settings":${JSON.stringify(world.settings)},"cards":[`,
+      `{"version":1,"cardEnvelopeVersion":${CARD_ENVELOPE_VERSION},"savedAt":${JSON.stringify(savedAt)},"worldId":${JSON.stringify(world.worldId)},"tick":${JSON.stringify(world.tick)},"settings":${JSON.stringify(world.settings)},"cards":[`,
       null,
       'utf8',
     );
@@ -3501,7 +3507,7 @@ function writeCompactWorldDirectAtomicSync(
     const cardParts: string[] = [];
     for (const c of world.cards.values()) {
       if (!c || c.deleted || isDerivedCartridgeCard(c)) continue;
-      const s = JSON.stringify(c);
+      const s = JSON.stringify(compactCardForPersistence(c));
       if (s !== undefined) cardParts.push(s);
       if (cardParts.length >= 64) writeBatch(cardParts, cardState);
     }
@@ -3509,7 +3515,7 @@ function writeCompactWorldDirectAtomicSync(
       coldStreamer.forEachColdRow((row) => {
         const c = row?.card;
         if (!c || !c.nuid || c.deleted || world.cards.has(c.nuid)) return;
-        const s = JSON.stringify(c);
+        const s = JSON.stringify(compactCardForPersistence(c));
         if (s !== undefined) cardParts.push(s);
         if (cardParts.length >= 64) writeBatch(cardParts, cardState);
       });
@@ -3638,6 +3644,7 @@ export function saveWorldVaultToDisk(
   }
   const snapshot: WorldVaultSnapshot = {
     version: 1,
+    cardEnvelopeVersion: CARD_ENVELOPE_VERSION,
     savedAt: new Date().toISOString(),
     worldId: world.worldId,
     tick: world.tick,
@@ -3682,7 +3689,10 @@ export function saveWorldVaultToDisk(
         if (stBefore.size <= 4 * 1024 * 1024) {
           const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
           if (prev && typeof prev === 'object' && prev.version === 1) {
-            const prevHash = hashWorldVaultContent(prev);
+            const hydratedPrev: WorldVaultSnapshot = Array.isArray(prev.cards)
+              ? { ...prev, cards: prev.cards.map(hydratePersistedCard) }
+              : prev;
+            const prevHash = hashWorldVaultContent(hydratedPrev);
             setLastSavedVaultMeta(resolved, { hash: prevHash, size: stBefore.size, mtimeMs: stBefore.mtimeMs });
             if (prevHash === getNextHash()) {
               if (getPendingCheckpointBytes(walPath) > 0) {
@@ -3697,7 +3707,11 @@ export function saveWorldVaultToDisk(
       }
     }
   }
-  writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
+  const diskSnapshot = {
+    ...snapshot,
+    cards: snapshot.cards.map(compactCardForPersistence),
+  };
+  writeFileAtomicSync(filePath, JSON.stringify(diskSnapshot, null, 2));
   compactVaultCheckpointsFromWalSync(walPath, resolved);
   try {
     const stAfter = fs.statSync(resolved);
@@ -3892,7 +3906,8 @@ function streamParseWorldVaultSync(resolved: string): WorldVaultSnapshot | null 
           }
           firstElem = false;
           const elemSlice = readBalancedJsonSlice();
-          arr.push(JSON.parse(elemSlice));
+          const parsedElem = JSON.parse(elemSlice);
+          arr.push(key === 'cards' ? hydratePersistedCard(parsedElem) : parsedElem);
         }
         out[key] = arr;
       } else {
@@ -5176,7 +5191,16 @@ export function unmountKnowledgeCartridgeFromWorld(params: {
 }
 
 export {
+  CARD_ENVELOPE_VERSION,
+  compactCardForPersistence,
+  hydratePersistedCard,
+  synthesizeStructuredCardContent,
+} from './compactCardCodec.js';
+export {
   OdrerirBlobStore,
+  OdrerirContentRefError,
+  formatOdrerirContentRef,
+  parseOdrerirContentRef,
   readTailLinesSync,
   rotateLogIfLarge,
   appendVaultWalDelta,
@@ -5184,7 +5208,12 @@ export {
   forEachJsonlLineChunked,
   createFileJournalSpillPort,
 } from './odrerirBlobStore.js';
-export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
+export type {
+  BlobBodyMeta,
+  OdrerirBlobStoreOptions,
+  OdrerirContentRefErrorCode,
+  ParsedOdrerirContentRef,
+} from './odrerirBlobStore.js';
 export { HelheimPager } from './helheimPager.js';
 export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
 export {
@@ -5433,6 +5462,12 @@ export {
   CARTRIDGE_L1_LID_RELPATH,
   CARTRIDGE_STACK_MANIFEST_FILENAME,
   STACK_MANIFEST_VERSION,
+  DEFAULT_CONTINUATION_PAGE_MAX_BYTES,
+  CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME,
+  CARTRIDGE_BOXES_FILENAME,
+  readCartridgeContinuationPages,
+  loadCartridgeBoxNodes,
+  loadCartridgeStackTree,
   SHELF_VERSION,
   DEFAULT_CARTRIDGE_VOLUME_BUDGET,
   resolveCartridgeVolumeBudget,
@@ -5467,6 +5502,11 @@ export type {
   CartridgeMerkleConfigEntry,
   CartridgeMerkleLid,
   CartridgeHonestyFlag,
+  CartridgeContinuationPageKind,
+  CartridgeContinuationPageEntry,
+  CartridgeBoxContainerNode,
+  CartridgeChildReference,
+  CartridgeStackTreeNode,
   CartridgeStackVolumeEntry,
   CartridgeStackManifest,
   SlotRoutingHeader,
@@ -5521,3 +5561,13 @@ export type {
   SubsystemCartridgeShelfOptions,
   SubsystemCartridgeShelfStats,
 } from './subsystemCartridges.js';
+export {
+  buildExportTreeFromCartridgeStackTree,
+  buildExportTreeFromVault,
+  exportYggdrasilMermaid,
+  exportYggdrasilOpml,
+  isContainerVisibleToObserver,
+  resolveObserverClearance,
+  type YggdrasilExportOptions,
+  type YggdrasilExportTreeNode,
+} from './yggdrasilExportLenses.js';

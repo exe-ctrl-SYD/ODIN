@@ -82,12 +82,15 @@ function makeCard(nuid: string, title: string, opts: Partial<CoreCardRecord> = {
     sig: opts.sig ?? 'CPT',
     tags: opts.tags ?? ['demo'],
     content: opts.content ?? `Verified record for ${title}.`,
-    fields: opts.fields ?? {},
+    fields:
+      opts.fields && typeof opts.fields.summary === 'string' && opts.fields.summary.length > 0
+        ? opts.fields
+        : { ...(opts.fields ?? {}), summary: title },
     boundary: opts.boundary ?? {
       state,
       ...defaultPermsForBoundaryState(state),
       clearance: 'public',
-      summaryDigest: title,
+      ...(state === 'sealed' || state === 'isolated' ? { summaryDigest: title } : {}),
     },
     version: 1,
   };

@@ -10,6 +10,65 @@ export interface BlobBodyMeta {
   byteLen: number;
   charLen: number;
   summary: string;
+  contentRef: string;
+}
+
+export type OdrerirContentRefErrorCode =
+  | 'CORRUPT_CONTENT_REF'
+  | 'MISSING_BLOB_STORE'
+  | 'UNREADABLE_CONTENT_REF';
+
+export class OdrerirContentRefError extends Error {
+  public readonly code: OdrerirContentRefErrorCode;
+  public readonly contentRef: string;
+  public readonly nuid?: string;
+
+  constructor(
+    code: OdrerirContentRefErrorCode,
+    contentRef: string,
+    message: string,
+    nuid?: string,
+  ) {
+    super(message);
+    this.name = 'OdrerirContentRefError';
+    this.code = code;
+    this.contentRef = contentRef;
+    this.nuid = nuid;
+  }
+}
+
+export interface ParsedOdrerirContentRef {
+  readonly nuid: string;
+  readonly byteLen: number;
+  readonly offset: number;
+}
+
+export function formatOdrerirContentRef(nuid: string, byteLen: number, offset: number): string {
+  return `odrerir:${nuid}:${byteLen}:${offset}`;
+}
+
+/**
+ * Parses `odrerir:<nuid>:<byteLen>:<offset>` from the right so NUIDs containing
+ * colons (e.g. `MOD:pkg/a.ts`) round-trip safely. Returns `null` when malformed.
+ */
+export function parseOdrerirContentRef(contentRef: string): ParsedOdrerirContentRef | null {
+  if (typeof contentRef !== 'string') return null;
+  const trimmed = contentRef.trim();
+  if (!trimmed.startsWith('odrerir:')) return null;
+  const body = trimmed.slice('odrerir:'.length);
+  const lastColon = body.lastIndexOf(':');
+  if (lastColon <= 0) return null;
+  const prevColon = body.lastIndexOf(':', lastColon - 1);
+  if (prevColon <= 0) return null;
+  const nuid = body.slice(0, prevColon);
+  const byteLenStr = body.slice(prevColon + 1, lastColon);
+  const offsetStr = body.slice(lastColon + 1);
+  if (!nuid || !/^\d+$/.test(byteLenStr) || !/^\d+$/.test(offsetStr)) return null;
+  const byteLen = Number(byteLenStr);
+  const offset = Number(offsetStr);
+  if (!Number.isSafeInteger(byteLen) || byteLen <= 0) return null;
+  if (!Number.isSafeInteger(offset) || offset < 0) return null;
+  return { nuid, byteLen, offset };
 }
 
 export interface OdrerirBlobStoreOptions {
@@ -124,6 +183,7 @@ export class OdrerirBlobStore {
                     byteLen: lineByteLen,
                     charLen: parsed.content.length,
                     summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
+                    contentRef: formatOdrerirContentRef(parsed.nuid, lineByteLen, lineStartOffset),
                   });
                   this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
                 }
@@ -155,6 +215,7 @@ export class OdrerirBlobStore {
                 byteLen: leftover.length,
                 charLen: parsed.content.length,
                 summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
+                contentRef: formatOdrerirContentRef(parsed.nuid, leftover.length, lineStartOffset),
               });
               this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
             }
@@ -185,11 +246,13 @@ export class OdrerirBlobStore {
       fs.closeSync(fd);
     }
 
+    const byteLen = lineBuf.length - 1;
     const meta: BlobBodyMeta = {
       offset,
-      byteLen: lineBuf.length - 1,
+      byteLen,
       charLen: cleanContent.length,
       summary: cleanContent.slice(0, 160).replace(/\s+/g, ' ').trim(),
+      contentRef: formatOdrerirContentRef(nuid, byteLen, offset),
     };
     this.index.set(nuid, meta);
     this.contentHashByNuid.set(nuid, hashBlobContent(cleanContent));
@@ -247,6 +310,87 @@ export class OdrerirBlobStore {
     }
   }
 
+  /**
+   * Strict offset/length dereference of a persisted `odrerir:<nuid>:<byteLen>:<offset>`
+   * pointer. Fails loudly with `OdrerirContentRefError` on malformed refs, NUID mismatch,
+   * missing blob store, out-of-bounds read, short read, or corrupt JSON payload.
+   */
+  public readByContentRef(contentRef: string, expectedNuid?: string): string {
+    const parsed = parseOdrerirContentRef(contentRef);
+    if (!parsed) {
+      throw new OdrerirContentRefError(
+        'CORRUPT_CONTENT_REF',
+        String(contentRef ?? ''),
+        `Malformed Odrerir contentRef: "${String(contentRef ?? '')}"`,
+        expectedNuid,
+      );
+    }
+    if (expectedNuid !== undefined && parsed.nuid !== expectedNuid) {
+      throw new OdrerirContentRefError(
+        'CORRUPT_CONTENT_REF',
+        contentRef,
+        `Odrerir contentRef NUID mismatch: ref="${parsed.nuid}" expected="${expectedNuid}"`,
+        expectedNuid,
+      );
+    }
+    if (!fs.existsSync(this.filePath)) {
+      throw new OdrerirContentRefError(
+        'MISSING_BLOB_STORE',
+        contentRef,
+        `Odrerir blob store file not found for contentRef "${contentRef}": ${this.filePath}`,
+        parsed.nuid,
+      );
+    }
+    const fd = fs.openSync(this.filePath, 'r');
+    try {
+      const stat = fs.fstatSync(fd);
+      if (parsed.offset + parsed.byteLen > stat.size) {
+        throw new OdrerirContentRefError(
+          'UNREADABLE_CONTENT_REF',
+          contentRef,
+          `Odrerir contentRef out of bounds (offset=${parsed.offset}, byteLen=${parsed.byteLen}, fileSize=${stat.size})`,
+          parsed.nuid,
+        );
+      }
+      const buf = Buffer.allocUnsafe(parsed.byteLen);
+      const readLen = fs.readSync(fd, buf, 0, parsed.byteLen, parsed.offset);
+      if (readLen !== parsed.byteLen) {
+        throw new OdrerirContentRefError(
+          'UNREADABLE_CONTENT_REF',
+          contentRef,
+          `Odrerir contentRef short read (expected=${parsed.byteLen}, actual=${readLen})`,
+          parsed.nuid,
+        );
+      }
+      let record: { nuid?: unknown; content?: unknown };
+      try {
+        record = JSON.parse(buf.subarray(0, readLen).toString('utf8')) as {
+          nuid?: unknown;
+          content?: unknown;
+        };
+      } catch (err) {
+        throw new OdrerirContentRefError(
+          'UNREADABLE_CONTENT_REF',
+          contentRef,
+          `Odrerir contentRef payload JSON parse failed: ${err instanceof Error ? err.message : String(err)}`,
+          parsed.nuid,
+        );
+      }
+      if (typeof record?.content !== 'string' || record.nuid !== parsed.nuid) {
+        throw new OdrerirContentRefError(
+          'UNREADABLE_CONTENT_REF',
+          contentRef,
+          `Odrerir contentRef payload mismatch or missing content (expected nuid="${parsed.nuid}", got "${String(record?.nuid ?? '')}")`,
+          parsed.nuid,
+        );
+      }
+      this.setLru(parsed.nuid, record.content);
+      return record.content;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   public has(nuid: string): boolean {
     return this.index.has(nuid);
   }
@@ -299,11 +443,13 @@ export class OdrerirBlobStore {
         if (body === null) continue;
         const lineBuf = Buffer.from(`${JSON.stringify({ nuid, content: body })}\n`, 'utf8');
         fs.writeSync(fdOut, lineBuf, 0, lineBuf.length, null);
+        const byteLen = lineBuf.length - 1;
         nextIndex.set(nuid, {
           offset: cursor,
-          byteLen: lineBuf.length - 1,
+          byteLen,
           charLen: body.length,
           summary: body.slice(0, 160).replace(/\s+/g, ' ').trim(),
+          contentRef: formatOdrerirContentRef(nuid, byteLen, cursor),
         });
         nextHashes.set(nuid, hashBlobContent(body));
         cursor += lineBuf.length;

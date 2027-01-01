@@ -30,8 +30,32 @@ export class OsmoticBleedSystem implements WorldSystem {
       const spatial = this.registry.getComponent(entityId, 'spatial');
       if (!envelope || !contents || !spatial) continue;
 
+      const selfState = String(envelope.containmentState ?? 'open').trim().toLowerCase();
+      if (selfState === 'sealed' || selfState === 'isolated') continue;
+
       const parentId = spatial.parentContainerId;
       if (!parentId) continue;
+
+      // Enforce structural Envelope isolation across the parentContainerId chain.
+      let blockedByAncestorEnvelope = false;
+      const visitedAncestors = new Set<string>([entityId]);
+      let curAncestorId: string | null | undefined = parentId;
+      let depth = 0;
+      while (curAncestorId && !visitedAncestors.has(curAncestorId)) {
+        visitedAncestors.add(curAncestorId);
+        const ancEnv = this.registry.getComponent(curAncestorId, 'envelope');
+        if (ancEnv) {
+          const ancState = String(ancEnv.containmentState ?? 'open').trim().toLowerCase();
+          if (ancState === 'isolated' || (depth === 0 && ancState === 'sealed')) {
+            blockedByAncestorEnvelope = true;
+            break;
+          }
+        }
+        const ancSpatial = this.registry.getComponent(curAncestorId, 'spatial');
+        curAncestorId = ancSpatial?.parentContainerId ?? null;
+        depth += 1;
+      }
+      if (blockedByAncestorEnvelope) continue;
 
       const parentContents = this.registry.getComponent(parentId, 'contents');
       if (!parentContents) continue;

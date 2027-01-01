@@ -406,10 +406,18 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
           return '';
         }
       }
+      const rawContentRef =
+        typeof liveCard.fields?.contentRef === 'string' && liveCard.fields.contentRef.trim().length > 0
+          ? liveCard.fields.contentRef.trim()
+          : typeof card.fields?.contentRef === 'string' && card.fields.contentRef.trim().length > 0
+            ? card.fields.contentRef.trim()
+            : '';
       const raw =
-        typeof card.content === 'string' && card.content.trim().length > 0
-          ? card.content
-          : (getWorkspaceOdrerirBlobStore().read(card.nuid) ?? card.content ?? '');
+        rawContentRef.length > 0
+          ? getWorkspaceOdrerirBlobStore().readByContentRef(rawContentRef, card.nuid)
+          : typeof card.content === 'string' && card.content.trim().length > 0
+            ? card.content
+            : (getWorkspaceOdrerirBlobStore().read(card.nuid) ?? card.content ?? '');
       if (shadowEnabled) return raw;
       return stripShadowBoxText(raw);
     },

@@ -654,10 +654,12 @@ export function extractSeamsFromSource(
   relPath: string,
   source: string,
   scope?: string,
+  options?: { readonly onOverflowSeam?: (rec: VorSeamRecord) => void },
 ): VorSeamExtractList {
   const normFile = normalizePosix(relPath);
   if (!source || isSecretConfigFile(normFile)) return emptySeamExtractList();
 
+  const onOverflowSeam = options?.onOverflowSeam;
   const seams: VorSeamRecord[] = [];
   const seenKeys = new Set<string>();
   let seamsSeen = 0;
@@ -668,7 +670,10 @@ export function extractSeamsFromSource(
     seenKeys.add(dedup);
     seamsSeen += 1;
     if (!isExportTypeSeam(rec.kind)) {
-      if (cappedKept >= MAX_SEAMS_PER_FILE) return;
+      if (cappedKept >= MAX_SEAMS_PER_FILE) {
+        onOverflowSeam?.(rec);
+        return;
+      }
       cappedKept += 1;
     }
     seams.push(rec);
@@ -1483,6 +1488,7 @@ export function extractSeamsFromConfig(
   relPath: string,
   content: string,
   scope?: string,
+  options?: { readonly onOverflowSeam?: (rec: VorSeamRecord) => void },
 ): VorSeamExtractList {
   const normFile = normalizePosix(relPath);
   if (!content || isSecretConfigFile(normFile) || !isAllowedConfigFile(normFile)) return emptySeamExtractList();
@@ -1496,6 +1502,7 @@ export function extractSeamsFromConfig(
   const isMakefile =
     baseLower === 'makefile' || baseLower.startsWith('makefile.') || baseLower === 'kbuild';
 
+  const onOverflowSeam = options?.onOverflowSeam;
   const seams: VorSeamRecord[] = [];
   const seenKeys = new Set<string>();
   let seamsSeen = 0;
@@ -1506,7 +1513,10 @@ export function extractSeamsFromConfig(
     seenKeys.add(dedup);
     seamsSeen += 1;
     if (!isExportTypeSeam(rec.kind)) {
-      if (cappedKept >= MAX_SEAMS_PER_FILE) return;
+      if (cappedKept >= MAX_SEAMS_PER_FILE) {
+        onOverflowSeam?.(rec);
+        return;
+      }
       cappedKept += 1;
     }
     seams.push(rec);

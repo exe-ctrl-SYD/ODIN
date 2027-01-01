@@ -11,16 +11,21 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  CARTRIDGE_STACK_MANIFEST_FILENAME,
   SHELF_VERSION,
   ShelfL0Error,
   SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
+  buildExportTreeFromCartridgeStackTree,
+  buildExportTreeFromVault,
   buildShelfL0Index,
   compileSubsystemCartridge,
   createVaultSnapshot,
   diffVaultSnapshots,
   discoverCartridgeSubsystemSpecs,
+  exportYggdrasilMermaid,
+  exportYggdrasilOpml,
   extractSingleFileWithVor,
   formatCrossServiceSeamReport,
   formatLuckMeterHookReport,
@@ -29,6 +34,7 @@ import {
   generateRepoStatusMarkdown,
   indexRepositoryWithVor,
   loadCartridgeMerkleLid,
+  loadCartridgeStackTree,
   loadSubsystemCartridgeCatalog,
   loadVaultSnapshot,
   loadWorldVaultFromDisk,
@@ -45,12 +51,17 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function parseMaxFilesFlag(raw, fallback) {
-  if (raw === undefined) return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || Math.trunc(n) < 1) {
-    throw new Error(`Invalid --max-files value "${String(raw)}". Expected a positive integer.`);
+  if (raw === undefined) return { ok: true, value: fallback };
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (!text || !Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_FLAG_VALUE',
+      error: `Invalid --max-files value "${String(raw)}". Expected a positive integer.`,
+    };
   }
-  return Math.trunc(n);
+  return { ok: true, value: n };
 }
 
 function parsePositiveIntFlagStrict(flagName, raw) {
@@ -361,7 +372,13 @@ async function main() {
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+    const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+    if (!maxFilesParsed.ok) {
+      console.error(JSON.stringify(maxFilesParsed, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const maxFiles = maxFilesParsed.value;
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
       ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
@@ -443,7 +460,13 @@ async function main() {
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = parseMaxFilesFlag(flags['max-files'], 500);
+    const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], 500);
+    if (!maxFilesParsed.ok) {
+      console.error(JSON.stringify(maxFilesParsed, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const maxFiles = maxFilesParsed.value;
     const includeTests = flags['no-tests'] !== '1';
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
@@ -591,6 +614,21 @@ async function main() {
         process.exitCode = 1;
         return;
       }
+      if (!isValidCliSubsystemId(subsystemId)) {
+        console.error(
+          JSON.stringify(
+            {
+              ok: false,
+              errorCode: 'INVALID_SUBSYSTEM_ID',
+              error: `Invalid subsystem cartridge id: "${String(subsystemId)}"`,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
       const includeRoots = flags['include-roots']
         ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -600,7 +638,13 @@ async function main() {
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const volOpts = parseVolumeBudgetFlags(flags);
       if (!volOpts.ok) {
         console.error(JSON.stringify(volOpts, null, 2));
@@ -649,10 +693,19 @@ async function main() {
       const rawJobs = flags.jobs !== undefined ? Number(flags.jobs) : 1;
       const maxJobs = Math.min(16, Math.max(1, os.cpus().length || 4));
       const jobs = Number.isFinite(rawJobs) ? Math.max(1, Math.min(maxJobs, Math.trunc(rawJobs))) : 1;
+      const includeExcludedDirs = flags['include-excluded-dirs']
+        ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const volOpts = parseVolumeBudgetFlags(flags);
       if (!volOpts.ok) {
         console.error(JSON.stringify(volOpts, null, 2));
@@ -685,6 +738,14 @@ async function main() {
       let nextIdx = 0;
 
       const runOne = async (spec) => {
+        if (!isValidCliSubsystemId(spec.subsystemId)) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_SUBSYSTEM_ID',
+            subsystemId: spec.subsystemId,
+            error: `Invalid subsystem cartridge id: "${String(spec.subsystemId)}"`,
+          };
+        }
         if (spec.missingIncludeRoot) {
           console.error(`Error [MISSING_ROOT]: subsystem "${spec.subsystemId}" declared missing root(s): ${spec.missingIncludeRoot}`);
           return {
@@ -694,6 +755,8 @@ async function main() {
             error: `MISSING_ROOT: Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
           };
         }
+        const effectiveServiceBox =
+          spec.serviceBox === '' ? undefined : (spec.serviceBox ?? spec.subsystemId);
         if (jobs === 1) {
           try {
             const report = compileSubsystemCartridge({
@@ -702,13 +765,14 @@ async function main() {
               outDir: resolvedOutDir,
               includeTests: flags['no-tests'] !== '1',
               ...(spec.includeRoots.length > 0 ? { includeRoots: spec.includeRoots } : {}),
+              ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
               ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
               ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
               ...(spec.maxFiles !== undefined ? { maxFiles: spec.maxFiles } : maxFiles !== undefined ? { maxFiles } : {}),
               ...(volOpts.enableMultiVolume ? { enableMultiVolume: true } : {}),
               ...(volOpts.volumeBudget ? { volumeBudget: volOpts.volumeBudget } : {}),
               ...(spec.scope ? { scope: spec.scope } : {}),
-              ...(spec.serviceBox ? { serviceBox: spec.serviceBox } : {}),
+              ...(effectiveServiceBox ? { serviceBox: effectiveServiceBox } : {}),
             });
             return { ok: true, subsystemId: spec.subsystemId, report };
           } catch (err) {
@@ -731,6 +795,9 @@ async function main() {
           '--include-roots',
           spec.includeRoots.join(','),
         ];
+        if (includeExcludedDirs && includeExcludedDirs.length > 0) {
+          workerArgs.push('--include-excluded-dirs', includeExcludedDirs.join(','));
+        }
         if (flags['no-tests'] === '1') workerArgs.push('--no-tests');
         if (flags['follow-includes'] === '1') workerArgs.push('--follow-includes');
         if (includeSearchPaths && includeSearchPaths.length > 0) {
@@ -748,7 +815,7 @@ async function main() {
           workerArgs.push('--volume-max-files', String(volOpts.maxFilesPerVolume));
         }
         if (spec.scope) workerArgs.push('--scope', spec.scope);
-        if (spec.serviceBox) workerArgs.push('--box', spec.serviceBox);
+        if (effectiveServiceBox) workerArgs.push('--box', effectiveServiceBox);
         const w = await runCartridgeWorker(cliSelfPath, workerArgs);
         return w.ok
           ? { ok: true, subsystemId: spec.subsystemId, report: w.report }
@@ -780,7 +847,7 @@ async function main() {
           });
         }
       }
-      const ok = failedSubsystems.length === 0;
+      let ok = failedSubsystems.length === 0;
       if (!ok) {
         process.exitCode = 1;
       }
@@ -789,7 +856,14 @@ async function main() {
         try {
           l0Index = buildShelfL0Index(resolvedOutDir);
         } catch (err) {
-          l0Index = { ok: false, error: err instanceof Error ? err.message : String(err) };
+          ok = false;
+          process.exitCode = 1;
+          l0Index = {
+            ok: false,
+            errorCode: 'L0_BUILD_FAILED',
+            ...(err instanceof ShelfL0Error ? { shelfErrorCode: err.code } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          };
         }
       }
       console.log(
@@ -805,6 +879,7 @@ async function main() {
             failedSubsystems,
             cartridges: built,
             l0Index,
+            ...(l0Index && l0Index.ok ? { l0IndexPath: path.join(resolvedOutDir, 'l0-routing.bin') } : {}),
           },
           null,
           2,
@@ -831,7 +906,13 @@ async function main() {
       }
       const resolvedOutDir = path.resolve(dirArg);
       const allowMissing = flags['allow-missing'] === '1';
-      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const maxFilesParsed = parseMaxFilesFlag(flags['max-files'], undefined);
+      if (!maxFilesParsed.ok) {
+        console.error(JSON.stringify(maxFilesParsed, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      const maxFiles = maxFilesParsed.value;
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -1229,7 +1310,196 @@ async function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, demo, luck-meter`);
+  if (cmd === 'export') {
+    const emitErr = (errorCode, error, extra = {}) => {
+      console.error(JSON.stringify({ ok: false, errorCode, error, ...extra }, null, 2));
+      process.exitCode = 1;
+    };
+
+    const rawFormat = typeof flags.format === 'string' ? flags.format.trim().toLowerCase() : '';
+    const format =
+      rawFormat === 'mmd' || rawFormat === 'mermaid'
+        ? 'mmd'
+        : rawFormat === 'opml'
+          ? 'opml'
+          : '';
+    if (!format) {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        `Invalid or missing --format value "${String(flags.format ?? '')}". Expected mmd, mermaid, or opml.`,
+      );
+      return;
+    }
+
+    const rawRole = flags.role !== undefined ? String(flags.role).trim().toLowerCase() : 'external';
+    if (rawRole !== 'external' && rawRole !== 'creator') {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        `Invalid --role value "${String(flags.role)}". Expected external or creator.`,
+      );
+      return;
+    }
+    const role = rawRole;
+
+    const validClearances = new Set(['public', 'known-to-related', 'hidden', 'author-only']);
+    let observerClearance;
+    if (flags.clearance !== undefined) {
+      const c = String(flags.clearance).trim().toLowerCase();
+      if (!validClearances.has(c)) {
+        emitErr(
+          'INVALID_FLAG_VALUE',
+          `Invalid --clearance value "${String(flags.clearance)}". Expected public, known-to-related, hidden, or author-only.`,
+        );
+        return;
+      }
+      observerClearance = c;
+    }
+
+    const maxDepthParsed = parsePositiveIntFlagStrict('max-depth', flags['max-depth']);
+    if (maxDepthParsed && !maxDepthParsed.ok) {
+      emitErr(maxDepthParsed.errorCode, maxDepthParsed.error);
+      return;
+    }
+    const maxNodesParsed = parsePositiveIntFlagStrict('max-nodes', flags['max-nodes']);
+    if (maxNodesParsed && !maxNodesParsed.ok) {
+      emitErr(maxNodesParsed.errorCode, maxNodesParsed.error);
+      return;
+    }
+
+    const hasCartridge = typeof flags['cartridge-dir'] === 'string' && flags['cartridge-dir'].trim().length > 0;
+    const hasShelf = typeof flags['shelf-dir'] === 'string' && flags['shelf-dir'].trim().length > 0;
+    const hasVaultPath = typeof flags['vault-path'] === 'string' && flags['vault-path'].trim().length > 0;
+    const hasDataDir = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim().length > 0;
+    const inputCount = (hasCartridge ? 1 : 0) + (hasShelf ? 1 : 0) + (hasVaultPath ? 1 : 0) + (hasDataDir ? 1 : 0);
+    if (inputCount === 0) {
+      emitErr(
+        'MISSING_INPUT',
+        'Usage: odin-cli export --format <mmd|opml> (--cartridge-dir <dir> | --shelf-dir <dir> | --vault-path <file> | --data-dir <dir> [--workspace <id>]) [--role external|creator] [--clearance <level>] [--max-depth N] [--max-nodes N] [--no-seams] [--title <text>] [--out <file>]',
+      );
+      return;
+    }
+    if (inputCount > 1) {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        'Specify exactly one input source: --cartridge-dir, --shelf-dir, --vault-path, or --data-dir.',
+      );
+      return;
+    }
+
+    let exportTree;
+    try {
+      if (hasCartridge) {
+        const cartDir = path.resolve(String(flags['cartridge-dir']).trim());
+        if (!fs.existsSync(cartDir) || !fs.statSync(cartDir).isDirectory()) {
+          emitErr('INPUT_NOT_FOUND', `Cartridge directory does not exist: ${cartDir}`);
+          return;
+        }
+        const stackTree = loadCartridgeStackTree(cartDir);
+        exportTree = buildExportTreeFromCartridgeStackTree(stackTree);
+      } else if (hasShelf) {
+        const shelfDir = path.resolve(String(flags['shelf-dir']).trim());
+        if (!fs.existsSync(shelfDir) || !fs.statSync(shelfDir).isDirectory()) {
+          emitErr('INPUT_NOT_FOUND', `Shelf directory does not exist: ${shelfDir}`);
+          return;
+        }
+        const entries = fs
+          .readdirSync(shelfDir, { withFileTypes: true })
+          .filter((e) => e.isDirectory())
+          .map((e) => e.name)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const children = [];
+        for (const name of entries) {
+          const subDir = path.join(shelfDir, name);
+          if (!fs.existsSync(path.join(subDir, CARTRIDGE_STACK_MANIFEST_FILENAME))) continue;
+          const stackTree = loadCartridgeStackTree(subDir);
+          children.push(buildExportTreeFromCartridgeStackTree(stackTree));
+        }
+        children.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const shelfLabel = path.basename(shelfDir) || 'shelf';
+        exportTree = {
+          id: `shelf:${shelfLabel}`,
+          kind: 'shelf',
+          label: shelfLabel,
+          parentContainerId: null,
+          childIds: children.map((c) => c.id),
+          boundary: {
+            state: 'open',
+            epistemicPermMilli: 1000,
+            causalPermMilli: 1000,
+            kineticPermMilli: 1000,
+            physicalPermMilli: 1000,
+            clearance: 'public',
+          },
+          children,
+        };
+      } else {
+        const workspaceId = String(flags.workspace ?? 'default').trim() || 'default';
+        const vaultPath = hasVaultPath
+          ? path.resolve(String(flags['vault-path']).trim())
+          : resolveWorkspacePaths(path.resolve(String(flags['data-dir']).trim()), workspaceId).vaultPath;
+        if (!fs.existsSync(vaultPath) || !fs.statSync(vaultPath).isFile()) {
+          emitErr('INPUT_NOT_FOUND', `Vault file does not exist: ${vaultPath}`);
+          return;
+        }
+        const vault = loadWorldVaultFromDisk(vaultPath);
+        if (!vault) {
+          emitErr('INPUT_NOT_FOUND', `Unable to load vault file: ${vaultPath}`);
+          return;
+        }
+        exportTree = buildExportTreeFromVault({
+          cards: vault.cards ?? [],
+          workspaceId,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ShelfL0Error) {
+        emitErr(err.code, err.message, {
+          indexPath: err.indexPath,
+          remediation: err.remediation,
+        });
+        return;
+      }
+      throw err;
+    }
+
+    const exportOpts = {
+      role,
+      ...(observerClearance ? { observerClearance } : {}),
+      ...(maxDepthParsed ? { maxDepth: maxDepthParsed.value } : {}),
+      ...(maxNodesParsed ? { maxNodes: maxNodesParsed.value } : {}),
+      ...(flags['no-seams'] === '1' ? { includeSeams: false } : {}),
+      ...(typeof flags.title === 'string' && flags.title.trim() ? { title: flags.title.trim() } : {}),
+    };
+    const rendered =
+      format === 'mmd'
+        ? exportYggdrasilMermaid(exportTree, exportOpts)
+        : exportYggdrasilOpml(exportTree, exportOpts);
+
+    if (typeof flags.out === 'string' && flags.out.trim()) {
+      const outPath = path.resolve(flags.out.trim());
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const tmpPath = `${outPath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpPath, rendered, 'utf8');
+      fs.renameSync(tmpPath, outPath);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            format,
+            outPath,
+            bytes: Buffer.byteLength(rendered, 'utf8'),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      process.stdout.write(rendered);
+    }
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, export, demo, luck-meter`);
   process.exitCode = 1;
 }
 

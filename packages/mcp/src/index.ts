@@ -15,6 +15,16 @@ export * from './idleSleep';
 export * from './sleipnirReflex';
 export * from './valkyrieDiamonds';
 export * from './gladsheimBlackboard';
+export {
+  buildExportTreeFromCartridgeStackTree,
+  buildExportTreeFromVault,
+  exportYggdrasilMermaid,
+  exportYggdrasilOpml,
+  isContainerVisibleToObserver,
+  resolveObserverClearance,
+  type YggdrasilExportOptions,
+  type YggdrasilExportTreeNode,
+} from '@workspace/core-store-json';
 export * from './server';
 export {
   splitMarkdownByHeadings,

@@ -3,7 +3,7 @@
 
 import fs from 'node:fs'; import { createHash } from 'node:crypto'; import os from 'node:os';
 import path from 'node:path';
-import { createFileJournalSpillPort } from './odrerirBlobStore.js'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
+import { createFileJournalSpillPort } from './odrerirBlobStore.js'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCFileAst, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, readVorSeamExtractMeta, reattachVorSeamExtractMeta, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly includeNuidMigrationMap?: boolean; readonly onFileContentHash?: (relPath: string, contentSha256: string, sealed: boolean) => void; readonly onlyFiles?: ReadonlySet<string>; readonly skipConfigScan?: boolean;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOverflowSymbol?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly symbol: AstSymbolRecord }) => void; readonly onOverflowSeam?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly seam: VorSeamRecord }) => void; readonly includeNuidMigrationMap?: boolean; readonly onFileContentHash?: (relPath: string, contentSha256: string, sealed: boolean) => void; readonly onlyFiles?: ReadonlySet<string>; readonly skipConfigScan?: boolean;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -1523,8 +1523,16 @@ export function getVorLanguageExtractor(relPath: string): VorLanguageExtractor {
  * Dispatches single-pass extraction through the VorLanguageExtractor registry
  * (TS/JS, Python `.py`, Go `.go`, C/H `.c`/`.h`).
  */
-export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
-  return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
+export function extractSourceFileAst(
+  relPath: string,
+  sourceText: string,
+  options?: { readonly onOverflowSymbol?: (sym: AstSymbolRecord) => void },
+): SourceFileAstSummary {
+  const extractor = getVorLanguageExtractor(relPath);
+  if (options?.onOverflowSymbol && extractor.id === cExtractor.id) {
+    return extractCFileAst(relPath, sourceText, { onOverflowSymbol: options.onOverflowSymbol });
+  }
+  return extractor.extractFile(relPath, sourceText);
 }
 
 /**
@@ -1640,7 +1648,6 @@ export function extractSingleFileWithVor(options: {
       state: 'open',
       ...defaultPermsForBoundaryState('open'),
       clearance: 'public',
-      summaryDigest: modSummaryText.slice(0, 220),
     },
     version: 1,
   });
@@ -1682,7 +1689,7 @@ export function extractSingleFileWithVor(options: {
         ...(boxTag ? [boxTag] : []),
       ],
       parentPlaceNuid: fileNuid,
-      content: `${sym.kind} ${sym.name} at ${sym.span}${sym.docSummary ? `\nDoc: ${sym.docSummary}` : ''}`,
+      content: '',
       fields: {
         file_path: relPath,
         symbol_name: sym.name,
@@ -1704,7 +1711,6 @@ export function extractSingleFileWithVor(options: {
         state: 'open',
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public',
-        summaryDigest: symSummaryText.slice(0, 220),
       },
       version: 1,
     });
@@ -1764,6 +1770,7 @@ export function extractSingleFileWithVor(options: {
       fields: {
         specifier: spec,
         imported_by: relPath,
+        summary: `Dependency ${spec}`.slice(0, 220),
         ...(normScope ? { repo_scope: normScope } : {}),
         ...(normBox ? { service_box: normBox } : {}),
       },
@@ -1771,7 +1778,6 @@ export function extractSingleFileWithVor(options: {
         state: 'open',
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public',
-        summaryDigest: `Dependency ${spec}`.slice(0, 220),
       },
       version: 1,
     });
@@ -1818,6 +1824,7 @@ export function extractSingleFileWithVor(options: {
             fields: {
               symbol_name: baseName,
               referenced_by: relPath,
+              summary: `Base ${baseName}`.slice(0, 220),
               ...(rawScope ? { repo_scope: rawScope } : {}),
               ...(rawBox ? { service_box: rawBox } : {}),
             },
@@ -1825,7 +1832,6 @@ export function extractSingleFileWithVor(options: {
               state: 'open',
               ...defaultPermsForBoundaryState('open'),
               clearance: 'public',
-              summaryDigest: `Base ${baseName}`.slice(0, 220),
             },
             version: 1,
           });
@@ -1892,12 +1898,23 @@ class SharedHeaderCache {
     relPath: string,
     scope: string,
     sourceText: string,
+    overflow?: {
+      readonly onOverflowSymbol?: (sym: AstSymbolRecord) => void;
+      readonly onOverflowSeam?: (rec: VorSeamRecord) => void;
+    },
   ): { readonly summary: SourceFileAstSummary; readonly seams: readonly VorSeamRecord[] } {
     const key = `${relPath}\0${scope}`;
     const contentHash = createHash('sha256').update(sourceText).digest('hex');
+    const needsOverflow = Boolean(overflow?.onOverflowSymbol || overflow?.onOverflowSeam);
 
     const memHit = this.mem.get(key);
-    if (memHit && memHit.contentHash === contentHash && memHit.relPath === relPath && memHit.scope === scope) {
+    if (
+      memHit &&
+      memHit.contentHash === contentHash &&
+      memHit.relPath === relPath &&
+      memHit.scope === scope &&
+      !(needsOverflow && (memHit.summary.symbolsTruncated || memHit.seamsTruncated))
+    ) {
       this.rememberInMem(key, memHit);
       return {
         summary: memHit.summary,
@@ -1916,7 +1933,8 @@ class SharedHeaderCache {
           parsed.scope === scope &&
           parsed.summary &&
           typeof parsed.summary.symbolsSeen === 'number' &&
-          typeof parsed.seamsSeen === 'number'
+          typeof parsed.seamsSeen === 'number' &&
+          !(needsOverflow && (parsed.summary.symbolsTruncated || parsed.seamsTruncated))
         ) {
           this.rememberInMem(key, parsed);
           return {
@@ -1929,8 +1947,17 @@ class SharedHeaderCache {
       }
     }
 
-    const summary = extractSourceFileAst(relPath, sourceText);
-    const seams = extractSeamsFromSource(relPath, sourceText, scope || undefined);
+    const summary = extractSourceFileAst(
+      relPath,
+      sourceText,
+      overflow?.onOverflowSymbol ? { onOverflowSymbol: overflow.onOverflowSymbol } : undefined,
+    );
+    const seams = extractSeamsFromSource(
+      relPath,
+      sourceText,
+      scope || undefined,
+      overflow?.onOverflowSeam ? { onOverflowSeam: overflow.onOverflowSeam } : undefined,
+    );
     const seamMeta = readVorSeamExtractMeta(seams);
     const entry: VorHeaderCacheEntry = {
       relPath,
@@ -2642,8 +2669,25 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       onFileContentHash(relPath, createHash('sha256').update(source, 'utf8').digest('hex'), sealed);
     }
     const isHdr = toAsciiLower(path.posix.extname(relPath)) === '.h';
-    const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, normScope, source) : null;
-    const summary = cachedHdr ? cachedHdr.summary : extractSourceFileAst(relPath, source);
+    const fileOverflowSym = options.onOverflowSymbol
+      ? (symbol: AstSymbolRecord) => options.onOverflowSymbol!({ relPath, isSecret: sealed, symbol })
+      : undefined;
+    const fileOverflowSeam = options.onOverflowSeam && !sealed
+      ? (seam: VorSeamRecord) => options.onOverflowSeam!({ relPath, isSecret: false, seam })
+      : undefined;
+    const cachedHdr = headerCache && isHdr && !sealed
+      ? headerCache.getOrParse(
+          relPath,
+          normScope,
+          source,
+          fileOverflowSym || fileOverflowSeam
+            ? { onOverflowSymbol: fileOverflowSym, onOverflowSeam: fileOverflowSeam }
+            : undefined,
+        )
+      : null;
+    const summary = cachedHdr
+      ? cachedHdr.summary
+      : extractSourceFileAst(relPath, source, fileOverflowSym ? { onOverflowSymbol: fileOverflowSym } : undefined);
     fileCount += 1;
     if (!sealed && summary.symbolsTruncated) {
       truncatedSymbolFilesCount += 1;
@@ -2664,7 +2708,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       ? []
       : cachedHdr
         ? cachedHdr.seams
-        : extractSeamsFromSource(relPath, source, normScope || undefined);
+        : extractSeamsFromSource(
+            relPath,
+            source,
+            normScope || undefined,
+            fileOverflowSeam ? { onOverflowSeam: fileOverflowSeam } : undefined,
+          );
     const fileSeamMeta = readVorSeamExtractMeta(fileSeams);
     if (!sealed && fileSeamMeta.seamsTruncated) {
       truncatedSeamFilesCount += 1;
@@ -2686,7 +2735,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           state: 'open' as const,
           ...defaultPermsForBoundaryState('open'),
           clearance: 'public' as const,
-          summaryDigest: modSummaryText.slice(0, 220),
         };
 
     const modTags = [
@@ -2794,16 +2842,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       const callsPreview = callsPreviewRaw.slice(0, 120);
       const callsTotalCount = !sealed ? sym.calls.length : 0;
       const callsPreviewTruncated = !sealed && (sym.calls.length > 6 || callsPreviewRaw.length > 120);
-      const symContentLines = sealed
-        ? ['Sealed symbol.']
-        : [
-            `${sym.kind} ${sym.name} at ${sym.span}`,
-            ...(sym.signature ? [`Signature: ${sym.signature}`] : []),
-            ...(sym.docSummary ? [`Summary: ${sym.docSummary}`] : []),
-            ...(sym.membersPreview ? [`Members: ${sym.membersPreview}`] : []),
-            ...(callsPreview ? [`Calls: ${callsPreview}`] : []),
-            ...(sym.constTableSummary ? [`Entries: ${sym.constTableSummary}`] : []),
-          ];
+      const symContentLines = sealed ? ['Sealed symbol.'] : [];
       const symSummaryText = sealed
         ? 'Sealed symbol'
         : sym.docSummary
@@ -2869,7 +2908,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               state: 'open',
               ...defaultPermsForBoundaryState('open'),
               clearance: 'public',
-              summaryDigest: symSummaryText.slice(0, 220),
             },
         version: 1,
       });
@@ -3551,7 +3589,14 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const cfgSeams = extractSeamsFromConfig(relPath, content, normScope || undefined);
+    const cfgSeams = extractSeamsFromConfig(
+      relPath,
+      content,
+      normScope || undefined,
+      options.onOverflowSeam
+        ? { onOverflowSeam: (seam) => options.onOverflowSeam!({ relPath, isSecret: false, seam }) }
+        : undefined,
+    );
     if (cfgSeams.length === 0) continue;
     const cfgSeamMeta = readVorSeamExtractMeta(cfgSeams);
     if (cfgSeamMeta.seamsTruncated) truncatedSeamFilesCount += 1;
@@ -3590,7 +3635,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         state: 'open' as const,
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public' as const,
-        summaryDigest: summaryText.slice(0, 220),
       },
       version: 1,
     });

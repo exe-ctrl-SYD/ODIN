@@ -12,16 +12,22 @@ import {
 import { FIXED_SCALE, compareCodeUnit } from '../kernel/fixedMath';
 import { canonicalizeJson, stableJsonStringify } from '../kernel/canonicalJson';
 import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
+import {
+  isYggdrasilContainerKind,
+  resolveDeterministicParentContainerId,
+  type YggdrasilContainerKind,
+} from '../cognition/containerTree';
 import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
-import type {
-  ContainmentAxis,
-  CoreCardRecord,
-  CoreFieldMeta,
-  CoreLinkRecord,
-  CoreNodeBoundary,
-  EdgeDirection,
-  FieldVisibility,
-  NodeContainmentState,
+import {
+  normalizeContainmentAxis,
+  type ContainmentAxis,
+  type CoreCardRecord,
+  type CoreFieldMeta,
+  type CoreLinkRecord,
+  type CoreNodeBoundary,
+  type EdgeDirection,
+  type FieldVisibility,
+  type NodeContainmentState,
 } from '../persistence/store';
 import {
   LID_INDEX_STATUSES,
@@ -438,7 +444,14 @@ export function extractUniversalContainer(
               ? entry.z
               : 0,
       },
-      parentContainerId: fields.parent_container_id ?? struct.spatial?.parentContainerId ?? null,
+      parentContainerId: resolveDeterministicParentContainerId(
+        {
+          parentPlaceNuid: (entry as { parentPlaceNuid?: string | null }).parentPlaceNuid,
+          fields,
+          tags: entry.tags,
+        },
+        struct.spatial?.parentContainerId ?? null,
+      ),
       adjacentNodes: arrayField(
         fields.connections ??
           fields.adjacentNodes ??
@@ -634,6 +647,8 @@ export function extractCognitiveNode(
 
   const facts: Record<string, string | number | boolean | null> = {};
   for (const [k, v] of Object.entries(fields)) {
+    // Explicit `<sig>_x_*` extension keys belong strictly to `facets.components['core.Custom']`.
+    if (/^[a-z]{3}_x_/i.test(k)) continue;
     if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
       facts[k] = v;
     } else if (v === null) {
@@ -773,7 +788,14 @@ export function extractCognitiveNode(
   let boundaryPerms = defaultPermsForBoundaryState('open');
   let clearance: FieldVisibility = 'public';
   let shadowGated = sig === 'SEX';
-  let summaryDigest = `${title} (${sig})`;
+  const fieldSummary =
+    typeof fields.summary === 'string' && fields.summary.trim()
+      ? fields.summary.trim().slice(0, 220)
+      : '';
+  let summaryDigest =
+    fieldSummary && card.boundary?.state !== 'sealed' && card.boundary?.state !== 'isolated'
+      ? fieldSummary
+      : `${title} (${sig})`;
 
   if (card.boundary) {
     boundaryState = card.boundary.state;
@@ -889,7 +911,8 @@ export function extractCognitiveNode(
     if (!srcSelf && !tgtSelf) continue;
 
     const dir: EdgeDirection = link.direction ?? (link.isBidirectional ? 'bidirectional' : 'forward');
-    const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+    const axis: ContainmentAxis =
+      normalizeContainmentAxis(link.axis) ?? classifyEdgeVerbToAxis(link.relationshipType);
     const relNorm = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
     const isInv = INVERTED_CONTAINMENT_VERBS.has(relNorm);
     const isHier = HIERARCHICAL_CONTAINMENT_VERBS.has(relNorm) || isInv;
@@ -1025,7 +1048,11 @@ export function extractCognitiveNode(
       fieldMeta: card.fieldMeta,
       components: card.components,
     },
-    { playEnabled: options.playEnabled, shadowEnabled: options.shadowEnabled },
+    {
+      playEnabled: options.playEnabled,
+      shadowEnabled: options.shadowEnabled,
+      ownedFactKeys: new Set(Object.keys(facts)),
+    },
   );
   const activeCompIds = new Set(derivedComps.componentIds);
   for (const tr of bundle?.traits ?? []) {
@@ -1293,6 +1320,20 @@ export function extractCognitiveNode(
       transcludedRefs,
       ...(localCoordinates ? { localCoordinates } : {}),
       adjacentNodes,
+      parentContainerId: resolveDeterministicParentContainerId(
+        {
+          parentPlaceNuid: (card as { parentPlaceNuid?: string | null }).parentPlaceNuid,
+          fields,
+          tags: card.tags,
+        },
+        parentsByAxis.spatial?.[0] ??
+          parentsByAxis.scope?.[0] ??
+          parentsByAxis.compositional?.[0] ??
+          null,
+      ),
+      containerKind: isYggdrasilContainerKind(fields.container_kind)
+        ? (fields.container_kind as YggdrasilContainerKind)
+        : 'card',
     },
     kinetics: {
       activeRspTraces,

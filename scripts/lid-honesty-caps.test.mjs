@@ -284,6 +284,7 @@ test('LidHonesty #3: C extractor 128/512 caps and cartridge consumedKsyms 256 ca
       includeRoots: ['subsys'],
       sealedPaths: ['subsys/secret_big.c'],
       maxUnresolvedCalls: 256,
+      disableContinuationSpill: true,
     });
     assert.equal(report.indexStatus, 'TRUNCATED');
     assert.equal(report.symbolsTruncated, true);
@@ -481,6 +482,7 @@ test('LidHonesty #6: per-file seam cap keeps EXPORT_SYMBOL after the 40th seam a
       includeRoots: ['kernel'],
       sealedPaths: ['kernel/sched/secret_core.c'],
       scope: 'kern',
+      disableContinuationSpill: true,
     });
     assert.equal(report.indexStatus, 'TRUNCATED');
     assert.equal(report.seamsTruncated, true);

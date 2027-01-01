@@ -166,6 +166,8 @@ export interface DeriveComponentsOptions {
   playEnabled?: boolean;
   shadowEnabled?: boolean;
   excludeShadow?: boolean;
+  /** Keys already owned by `state.facts` so `core.Custom` never double-dumps scalar facts. */
+  ownedFactKeys?: ReadonlySet<string>;
 }
 
 const NON_COMPONENT_META_KEYS = new Set([
@@ -354,7 +356,7 @@ export function deriveEntityComponentsOnRead(
       continue;
     }
 
-    if (!NON_COMPONENT_META_KEYS.has(lowerKey)) {
+    if (!NON_COMPONENT_META_KEYS.has(lowerKey) && !options.ownedFactKeys?.has(key)) {
       activeSet.add('core.Custom');
       ensureBucket('core.Custom')[key] = value;
     }

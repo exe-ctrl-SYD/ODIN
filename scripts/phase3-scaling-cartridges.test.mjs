@@ -489,8 +489,8 @@ test('Phase3 #4b: LKI-046 restores cross-file calls and imports links in cartrid
     const catalog = JSON.parse(rawCatalog);
     assert.equal(
       rawCatalog,
-      `${JSON.stringify(catalog, null, 2)}\n`,
-      'Streamed cartridge-catalog.json must be byte-identical to JSON.stringify(..., null, 2)',
+      `${JSON.stringify(catalog)}\n`,
+      'Streamed cartridge-catalog.json must be byte-identical to compact JSON.stringify(...)',
     );
     assert.equal(catalog.linkCount, report.linkCount);
     assert.ok(catalog.linkCount > catalog.symbolCount);

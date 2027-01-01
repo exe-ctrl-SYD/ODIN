@@ -15,6 +15,7 @@ import {
 import { writeFileAtomicWithRetry } from './organStateStore';
 import { MyceliumNetwork, type MyceliumRebalanceResult } from './myceliumNetwork';
 import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
+import { compactCardForPersistence, hydratePersistedCard } from './compactCardCodec.js';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
@@ -640,7 +641,7 @@ function writeShardBinaryFile(
 
     for (const { chunkId, cards } of chunkEntries) {
       for (const card of cards) {
-        const payload = Buffer.from(JSON.stringify(card), 'utf8');
+        const payload = Buffer.from(JSON.stringify(compactCardForPersistence(card)), 'utf8');
         const lenPrefix = Buffer.allocUnsafe(4);
         lenPrefix.writeUInt32LE(payload.byteLength, 0);
         queueBuf(lenPrefix);
@@ -742,7 +743,7 @@ function writeRomChunkBinaryFile(
   let cursor = ROM_HEADER_BYTES;
   const payloadChunks: Buffer[] = [];
   for (const card of sortedCards) {
-    const payload = Buffer.from(JSON.stringify(card), 'utf8');
+    const payload = Buffer.from(JSON.stringify(compactCardForPersistence(card)), 'utf8');
     const lenPrefix = Buffer.allocUnsafe(4);
     lenPrefix.writeUInt32LE(payload.byteLength, 0);
     payloadChunks.push(lenPrefix, payload);
@@ -1271,7 +1272,7 @@ export class SealShardedRomReader {
     const buf = Buffer.allocUnsafe(hit.entry.byteLen);
     const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
     if (read !== hit.entry.byteLen) return null;
-    return JSON.parse(buf.toString('utf8')) as CoreCardRecord;
+    return hydratePersistedCard(JSON.parse(buf.toString('utf8')));
   }
 
   public readChunkCards(chunkId: string): CoreCardRecord[] {
@@ -1285,7 +1286,7 @@ export class SealShardedRomReader {
       const buf = Buffer.allocUnsafe(hit.entry.byteLen);
       const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
       if (read === hit.entry.byteLen) {
-        out.push(JSON.parse(buf.toString('utf8')) as CoreCardRecord);
+        out.push(hydratePersistedCard(JSON.parse(buf.toString('utf8'))));
       }
     }
     return out;

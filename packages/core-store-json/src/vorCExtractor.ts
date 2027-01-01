@@ -619,7 +619,11 @@ interface PpDepthFrame {
  * Single-pass, zero-allocation-discipline C / Header extractor tailored for
  * Linux kernel idioms under the 96 MB heap profile.
  */
-export function extractCFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
+export function extractCFileAst(
+  relPath: string,
+  sourceText: string,
+  options?: { readonly onOverflowSymbol?: (sym: AstSymbolRecord) => void },
+): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
   const isHeader = /\.(?:h|hh|hpp|hxx)$/i.test(normPath);
   const imports: AstImportRecord[] = [];
@@ -647,12 +651,16 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   const active: ActiveCBlock[] = [];
   let awaitingTypedefBlock: ActiveCBlock | null = null;
 
+  const onOverflowSymbol = options?.onOverflowSymbol;
   const maxSymbols = isHeader ? MAX_C_SYMBOLS_PER_FILE : MAX_C_SOURCE_SYMBOLS_PER_FILE;
   let symbolsSeen = 0;
   const emitSymbol = (sym: AstSymbolRecord): void => {
     if (!sym.name || typeof sym.name !== 'string') return;
     symbolsSeen += 1;
-    if (symbols.length >= maxSymbols) return;
+    if (symbols.length >= maxSymbols) {
+      onOverflowSymbol?.(sym);
+      return;
+    }
     symbols.push(sym);
   };
 
@@ -803,7 +811,22 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       }
       if (defineConstCount >= MAX_C_DEFINE_CONSTS || symbols.length >= maxSymbols) {
         symbolsSeen += 1;
-        pendingDocLines = [];
+        if (onOverflowSymbol) {
+          const docSummary = consumeDocSummary();
+          onOverflowSymbol({
+            name,
+            kind: 'const',
+            exported: isHeader,
+            startLine: dirStartLine,
+            endLine: dirEndLine,
+            span: `${normPath}:${dirStartLine}-${dirEndLine}`,
+            calls: [],
+            signature: clipText(rawDir, 140),
+            ...(docSummary ? { docSummary } : {}),
+          });
+        } else {
+          pendingDocLines = [];
+        }
         return;
       }
       defineConstCount += 1;

@@ -69,6 +69,7 @@ export interface EnvelopeComponent {
   thermalConductivity: number;
   radiationShielding: number;
   corrosionResistance: number;
+  containmentState?: string;
 }
 
 export interface PsychologyComponent {

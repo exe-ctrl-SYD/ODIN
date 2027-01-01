@@ -2,7 +2,9 @@
 // @intent: Provide a lean delta-driven Alpha/Lazy-Beta Rete matcher synchronized incrementally from FactArena dirty slots.
 
 import { FIXED_SCALE, TBD_SENTINEL } from '../kernel/fixedMath';
+import type { FieldVisibility } from '../persistence/store';
 import { CognitiveSymbolTable, FactArena, FactKind, FactStatus, type ArenaFactView } from './arena';
+import { canCrossContainerEnvelopes, type NodeBoundaryTable } from './cognitiveNode';
 
 export type ReteOp =
   | 'eq'
@@ -311,7 +313,12 @@ export class LeanReteEngine {
 
   public evaluateAgenda(
     arena: FactArena,
-    options: { maxJoinActivations?: number } = {},
+    options: {
+      maxJoinActivations?: number;
+      boundaries?: NodeBoundaryTable;
+      observerClearance?: FieldVisibility;
+      sourceContainerId?: number;
+    } = {},
   ): ReteAgendaItem[] {
     this.flushPendingBackfills(arena);
     const maxJoinActivations = Math.max(32, Math.trunc(options.maxJoinActivations ?? 2048));
@@ -455,8 +462,60 @@ export class LeanReteEngine {
     this.dirtyRules.clear();
 
     const agenda: ReteAgendaItem[] = [];
+    const boundaries = options.boundaries;
+    const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+    const sourceContainerId = options.sourceContainerId;
+
+    const isItemAllowedByEnvelope = (item: ReteAgendaItem): boolean => {
+      if (!boundaries) return true;
+      const eids = item.entityIds;
+      if (eids.length === 0) return true;
+      if (observerClearance !== 'author-only') {
+        for (let i = 0; i < eids.length; i += 1) {
+          const seen = new Set<number>();
+          let cur = eids[i];
+          while (cur >= 0 && !seen.has(cur)) {
+            seen.add(cur);
+            const bnd = boundaries.getBoundary(cur);
+            if (bnd && (bnd.state === 'sealed' || bnd.state === 'isolated')) {
+              return false;
+            }
+            cur = boundaries.getParentContainer(cur);
+          }
+        }
+      }
+      if (sourceContainerId !== undefined) {
+        for (let i = 0; i < eids.length; i += 1) {
+          if (
+            !canCrossContainerEnvelopes(sourceContainerId, eids[i], boundaries, {
+              observerClearance,
+            }).allowed
+          ) {
+            return false;
+          }
+        }
+      }
+      if (eids.length > 1) {
+        const anchor = eids[0];
+        for (let i = 1; i < eids.length; i += 1) {
+          if (
+            !canCrossContainerEnvelopes(anchor, eids[i], boundaries, {
+              observerClearance,
+            }).allowed
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
     for (const list of this.cachedByRule.values()) {
-      for (const item of list) agenda.push(item);
+      for (const item of list) {
+        if (isItemAllowedByEnvelope(item)) {
+          agenda.push(item);
+        }
+      }
     }
 
     agenda.sort((a, b) => {

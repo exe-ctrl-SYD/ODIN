@@ -1,20 +1,32 @@
 // @target: /packages/mcp/src/kvasir.ts | @lang: typescript | @theory: Deterministic Human-First Entity Resolution & Heimdall Pre-Filtering
 // @intent: Kvasir — resolve human-first card references (NUID, NUID alias, repo-relative file_path, exact title, symbol, alias, ASCII-folded, sub_anchor file::symbol, and path/qualified suffix) strictly over Heimdall-visible, non-cold-storage cards with fail-closed ambiguous_ref reporting.
 
+import fs from 'node:fs';
 import {
+  CognitiveSymbolTable,
+  NodeBoundaryTable,
   buildEpistemicWorldIndex,
+  canCrossContainerEnvelopes,
   compareCodeUnit,
+  defaultPermsForBoundaryState,
   filterCardForObserver,
   isAuthorUnfilteredRole,
   isColdStorageCard,
   listPantheonOrganAliases,
   matchPantheonEntryToModulePaths,
   PANTHEON_MANIFEST,
+  resolveDeterministicParentContainerId,
+  type ContainerSeamGrant,
   type CoreCardRecord,
   type CoreWorldState,
   type EpistemicWorldIndex,
+  type FieldVisibility,
   type ReadObserverContext,
 } from '@workspace/core';
+import {
+  loadCartridgeStackTree,
+  type CartridgeStackTreeNode,
+} from '@workspace/core-store-json';
 import type { McpToolResult } from './protocol';
 
 export const KVASIR_CODENAME = 'Kvasir';
@@ -66,11 +78,129 @@ export function isKvasirRefAmbiguous(res: KvasirResolutionResult): res is Kvasir
   return !res.ok && (res as KvasirResolutionFailure).error === 'ambiguous_ref';
 }
 
+export interface ContainerEnvelopeContext {
+  readonly symbols: CognitiveSymbolTable;
+  readonly boundaries: NodeBoundaryTable;
+}
+
+/**
+ * Builds a deterministic `CognitiveSymbolTable` + `NodeBoundaryTable` covering
+ * mounted Wave D `CartridgeStackTreeNode` trees (`loadCartridgeStackTree`),
+ * world cards (`resolveDeterministicParentContainerId` + `card.boundary`), and
+ * explicit clearance-checked `ContainerSeamGrant` seams.
+ * Missing cartridge directories are skipped; cyclic manifests fail closed with
+ * `CARTRIDGE_CONTAINER_CYCLE`.
+ */
+export function buildContainerEnvelopeContext(
+  world: CoreWorldState,
+  options: {
+    readonly cartridgeDirs?: readonly string[];
+    readonly cartridgeTrees?: readonly CartridgeStackTreeNode[];
+    readonly seams?: readonly ContainerSeamGrant[];
+  } = {},
+): ContainerEnvelopeContext {
+  const symbols = new CognitiveSymbolTable();
+  const boundaries = new NodeBoundaryTable();
+  const explicitBoundaries = new Set<number>();
+  const pendingParents: Array<{ childId: number; parentId: number }> = [];
+
+  const registerCartridgeNode = (node: CartridgeStackTreeNode): void => {
+    const cid = symbols.internEntity(node.containerId);
+    boundaries.setBoundary(cid, {
+      state: 'open',
+      ...defaultPermsForBoundaryState('open'),
+      clearance: 'public',
+    });
+    explicitBoundaries.add(cid);
+    if (node.parentContainerId) {
+      pendingParents.push({
+        childId: cid,
+        parentId: symbols.internEntity(node.parentContainerId),
+      });
+    }
+    for (const box of node.boxes ?? []) {
+      const bid = symbols.internEntity(box.id);
+      boundaries.setBoundary(bid, box.boundary ?? {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+      });
+      explicitBoundaries.add(bid);
+      if (box.parentContainerId) {
+        pendingParents.push({
+          childId: bid,
+          parentId: symbols.internEntity(box.parentContainerId),
+        });
+      }
+      for (const nuid of box.childCardNuids ?? []) {
+        const kid = symbols.internEntity(nuid);
+        pendingParents.push({ childId: kid, parentId: bid });
+      }
+    }
+    for (const child of node.children ?? []) {
+      registerCartridgeNode(child);
+    }
+  };
+
+  for (const dir of options.cartridgeDirs ?? []) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    registerCartridgeNode(loadCartridgeStackTree(dir));
+  }
+  for (const tree of options.cartridgeTrees ?? []) {
+    if (tree) registerCartridgeNode(tree);
+  }
+
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted) continue;
+    const eid = symbols.internEntity(card.nuid);
+    if (card.boundary) {
+      boundaries.setBoundary(eid, card.boundary);
+      explicitBoundaries.add(eid);
+    } else if (!explicitBoundaries.has(eid)) {
+      boundaries.setBoundary(eid, {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+      });
+      explicitBoundaries.add(eid);
+    }
+    const parentStr = card.parentContainerId ?? resolveDeterministicParentContainerId(card, null);
+    if (parentStr && parentStr !== card.nuid) {
+      pendingParents.push({
+        childId: eid,
+        parentId: symbols.internEntity(parentStr),
+      });
+    }
+  }
+
+  for (const edge of pendingParents) {
+    boundaries.setParentContainer(edge.childId, edge.parentId);
+  }
+
+  for (const seam of options.seams ?? []) {
+    if (!seam) continue;
+    boundaries.registerEnvelopeSeam(
+      symbols.internEntity(seam.fromContainerId),
+      symbols.internEntity(seam.toContainerId),
+      symbols.internEntity(seam.lcaContainerId),
+      seam.clearance,
+    );
+  }
+
+  return { symbols, boundaries };
+}
+
 export interface KvasirResolveOptions {
   readonly epistemicIndex?: EpistemicWorldIndex;
   readonly maxCandidates?: number;
   /** Defaults to false for non-creators; creators always see cold-storage cards. */
   readonly includeColdStorage?: boolean;
+  readonly sourceContainerId?: string;
+  readonly observerClearance?: FieldVisibility;
+  readonly cartridgeDirs?: readonly string[];
+  readonly cartridgeTrees?: readonly CartridgeStackTreeNode[];
+  readonly seams?: readonly ContainerSeamGrant[];
+  readonly envelopeContext?: ContainerEnvelopeContext;
 }
 
 /** Pure ASCII lowercase folding — immune to locale-specific rules (e.g. Turkish tr_TR I -> dotless i). */
@@ -210,11 +340,41 @@ export function kvasirResolveCardRef(
     if (!cachedEpIdx) cachedEpIdx = buildEpistemicWorldIndex(world);
     return cachedEpIdx;
   };
+  const needsEnvelopeCheck =
+    !authorUnfiltered &&
+    typeof options.sourceContainerId === 'string' &&
+    options.sourceContainerId.trim().length > 0;
+  const envCtx = needsEnvelopeCheck
+    ? (options.envelopeContext ??
+      buildContainerEnvelopeContext(world, {
+        cartridgeDirs: options.cartridgeDirs,
+        cartridgeTrees: options.cartridgeTrees,
+        seams: options.seams,
+      }))
+    : undefined;
+  const effClearance: FieldVisibility = options.observerClearance ?? 'public';
+  const sourceEntityId =
+    needsEnvelopeCheck && envCtx
+      ? envCtx.symbols.internEntity(options.sourceContainerId!.trim())
+      : -1;
 
   const visibleOrNull = (raw: CoreCardRecord | undefined): CoreCardRecord | null => {
     if (!raw || raw.deleted) return null;
     if (!includeCold && isColdStorageCard(raw)) return null;
-    return filterCardForObserver(world, raw, obsCtx, getEpIdx());
+    const filtered = filterCardForObserver(world, raw, obsCtx, getEpIdx());
+    if (!filtered) return null;
+    if (needsEnvelopeCheck && envCtx && sourceEntityId >= 0) {
+      const targetEntityId = envCtx.symbols.getEntityId(filtered.nuid);
+      if (
+        targetEntityId >= 0 &&
+        !canCrossContainerEnvelopes(sourceEntityId, targetEntityId, envCtx.boundaries, {
+          observerClearance: effClearance,
+        }).allowed
+      ) {
+        return null;
+      }
+    }
+    return filtered;
   };
 
   // Tier 1: Exact NUID and world.nuidAliases (preserving exact internal identity lookups).

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildEpistemicWorldIndex,
+  canCrossContainerEnvelopes,
   compareCodeUnit,
   createInfluenceFieldSet,
   stableJsonStringify,
@@ -19,11 +20,13 @@ import {
   seedChannel,
   type BlindClueProbe,
   type CluePickerCandidate,
+  type ContainerSeamGrant,
   type CoreCardRecord,
   type CoreWorldState,
   type CsrGraph,
   type DStarLitePlanner,
   type EpistemicWorldIndex,
+  type FieldVisibility,
   type HuginnPathEdge,
   type HuginnPathNode,
   type ReadObserverContext,
@@ -33,10 +36,12 @@ import {
   type SubsystemCartridgeShelf,
 } from '@workspace/core-store-json';
 import {
+  buildContainerEnvelopeContext,
   isKvasirRefAmbiguous,
   kvasirResolveCardRef,
   normalizeRepoPath,
   toAsciiLower,
+  type ContainerEnvelopeContext,
   type KvasirCandidateSummary,
 } from './kvasir';
 
@@ -246,6 +251,10 @@ export interface PlanBreakerBoardOptions {
   readonly cartridgeShelf?: SubsystemCartridgeShelf | null;
   readonly epistemicIndex?: EpistemicWorldIndex;
   readonly changedFileContents?: Readonly<Record<string, ChangedFileContents>>;
+  readonly cartridgeDirs?: readonly string[];
+  readonly sourceContainerId?: string;
+  readonly observerClearance?: FieldVisibility;
+  readonly seams?: readonly ContainerSeamGrant[];
 }
 
 export interface FormatBreakerReceiptInput {
@@ -1426,6 +1435,32 @@ export function soundGjallarhornPlan(
     if (!cachedEpIdx) cachedEpIdx = buildEpistemicWorldIndex(world);
     return cachedEpIdx;
   };
+  const effClearance: FieldVisibility = options.observerClearance ?? 'public';
+  const sourceContainerIdStr =
+    typeof options.sourceContainerId === 'string' && options.sourceContainerId.trim().length > 0
+      ? options.sourceContainerId.trim()
+      : '';
+  const needsEnvelopeCtx =
+    !authorUnfiltered &&
+    (sourceContainerIdStr.length > 0 || (options.cartridgeDirs?.length ?? 0) > 0);
+  const envCtx: ContainerEnvelopeContext | undefined = needsEnvelopeCtx
+    ? buildContainerEnvelopeContext(world, {
+        cartridgeDirs: options.cartridgeDirs,
+        seams: options.seams,
+      })
+    : undefined;
+  const sourceEnvEid =
+    envCtx && sourceContainerIdStr.length > 0
+      ? envCtx.symbols.internEntity(sourceContainerIdStr)
+      : -1;
+  const isNuidAllowedByEnvelope = (nuid: string): boolean => {
+    if (!envCtx || sourceEnvEid < 0) return true;
+    const tid = envCtx.symbols.getEntityId(nuid);
+    if (tid < 0) return true;
+    return canCrossContainerEnvelopes(sourceEnvEid, tid, envCtx.boundaries, {
+      observerClearance: effClearance,
+    }).allowed;
+  };
   if (options.cartridgeShelf && world.cards.size >= 5_000) {
     options.cartridgeShelf.unmountAllReaders?.();
   }
@@ -1492,7 +1527,12 @@ export function soundGjallarhornPlan(
     }
 
     const epIdx = getEpIdx();
-    const res = kvasirResolveCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
+    const res = kvasirResolveCardRef(world, rawRef, obsCtx, {
+      epistemicIndex: epIdx,
+      ...(sourceContainerIdStr ? { sourceContainerId: sourceContainerIdStr } : {}),
+      observerClearance: effClearance,
+      ...(envCtx ? { envelopeContext: envCtx } : {}),
+    });
     let liveCard: CoreCardRecord | undefined;
     let liveMatchedBy = '';
     if (isKvasirRefAmbiguous(res)) {
@@ -1705,6 +1745,7 @@ export function soundGjallarhornPlan(
         if ((brArr?.[i] ?? 0) <= 0) continue;
         const nid = graph.csr.idToNode[i];
         const owner = graph.owningModByNuid.get(nid);
+        if (owner && !isNuidAllowedByEnvelope(owner.nuid)) continue;
         if (owner && !graph.circuitByTestNuid.has(owner.nuid)) {
           impactedSourceNuids.add(owner.nuid);
           const fp = readCardFilePath(owner);
