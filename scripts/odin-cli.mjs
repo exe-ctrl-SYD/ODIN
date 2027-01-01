@@ -17,11 +17,15 @@ import {
   SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
+  buildExportTreeFromCartridgeStackTree,
+  buildExportTreeFromVault,
   buildShelfL0Index,
   compileSubsystemCartridge,
   createVaultSnapshot,
   diffVaultSnapshots,
   discoverCartridgeSubsystemSpecs,
+  exportYggdrasilMermaid,
+  exportYggdrasilOpml,
   extractSingleFileWithVor,
   formatCrossServiceSeamReport,
   formatLuckMeterHookReport,
@@ -1371,13 +1375,6 @@ async function main() {
       );
       return;
     }
-
-    const {
-      buildExportTreeFromCartridgeStackTree,
-      buildExportTreeFromVault,
-      exportYggdrasilMermaid,
-      exportYggdrasilOpml,
-    } = await import('../packages/mcp/dist/index.js');
 
     let exportTree;
     try {

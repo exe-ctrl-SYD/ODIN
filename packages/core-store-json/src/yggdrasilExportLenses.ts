@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// @target: /packages/mcp/src/yggdrasilExportLenses.ts [new file] | @lang: typescript | @theory: Zero-Dependency Portable Tree Lenses & Envelope Secrecy
+// @target: /packages/core-store-json/src/yggdrasilExportLenses.ts | @lang: typescript | @theory: Zero-Dependency Portable Tree Lenses & Envelope Secrecy
 // @intent: Read-only pure-string Mermaid (.mmd) and OPML 2.0 (.opml) exporters over any recursive Yggdrasil ContainerNode tree, honoring downward Envelope visibility and deterministic compareCodeUnit ordering with zero external dependencies.
 
 import {
@@ -18,7 +18,7 @@ import {
 import type {
   CartridgeBoxContainerNode,
   CartridgeStackTreeNode,
-} from '@workspace/core-store-json';
+} from './subsystemCartridges';
 
 export interface YggdrasilExportTreeNode extends ContainerNode {
   readonly children?: readonly YggdrasilExportTreeNode[];

@@ -5554,3 +5554,13 @@ export type {
   SubsystemCartridgeShelfOptions,
   SubsystemCartridgeShelfStats,
 } from './subsystemCartridges.js';
+export {
+  buildExportTreeFromCartridgeStackTree,
+  buildExportTreeFromVault,
+  exportYggdrasilMermaid,
+  exportYggdrasilOpml,
+  isContainerVisibleToObserver,
+  resolveObserverClearance,
+  type YggdrasilExportOptions,
+  type YggdrasilExportTreeNode,
+} from './yggdrasilExportLenses.js';
