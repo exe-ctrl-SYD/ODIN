@@ -9,6 +9,7 @@ import {
   normalizeLexicalPos,
   openStream,
   parseLoreContext,
+  quantizeToMilliInt,
   type EvidencePacket,
   type LexicalPos,
   type ScoredSlotCandidate,
@@ -565,7 +566,7 @@ export const SCORED_SENTENCE_THRESHOLDS_MILLI = {
 
 function toUnitScoreMilli(score: number): number {
   if (typeof score !== 'number' || !Number.isFinite(score)) return 0;
-  return Math.max(0, Math.min(1000, Math.round(score * 100)));
+  return quantizeToMilliInt(score / 10, 0, 1000);
 }
 
 function chooseDeterministicallyFromScored(

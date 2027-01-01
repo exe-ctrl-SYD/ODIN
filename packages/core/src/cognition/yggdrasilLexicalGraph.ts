@@ -15,9 +15,15 @@ import type {
   CoreCardRecord,
   CoreFieldMeta,
   CoreLinkRecord,
+  CoreNodeBoundary,
   CoreProposalRecord,
   CoreWorldState,
+  FieldVisibility,
 } from '../persistence/store';
+import {
+  MAX_OVERLAY_CHAIN_DEPTH,
+  isContainerBoundaryVisibleToObserver,
+} from './containerTree';
 import type { UniversalContainer } from '../ucs/schemas';
 import {
   computeCognitiveNodeChecksum,
@@ -26,6 +32,39 @@ import {
   type CognitiveNodeTbdItem,
   type CognitiveNodeView,
 } from '../ucs/cognitiveNodeSchema';
+
+/**
+ * Explicit integer/milli quantization seam (RT-14).
+ * Converts float scoring outputs into deterministic integer milli units before
+ * feeding counters, rings, maturity thresholds, or blame predicates.
+ */
+export function quantizeToMilliInt(
+  value: number,
+  minMilli?: number,
+  maxMilli?: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return minMilli !== undefined ? Math.trunc(minMilli) : 0;
+  }
+  let q = Math.round(value * 1000);
+  if (q === 0) q = 0; // normalize -0
+  if (minMilli !== undefined && q < Math.trunc(minMilli)) q = Math.trunc(minMilli);
+  if (maxMilli !== undefined && q > Math.trunc(maxMilli)) q = Math.trunc(maxMilli);
+  return q;
+}
+
+/** Quantizes a normalized [0, 1] unit score into integer [0, 1000] milli units. */
+export function quantizeUnitScoreToMilliInt(value: number): number {
+  return quantizeToMilliInt(value, 0, 1000);
+}
+
+/** Deterministic integer milli multiplication via `Math.imul` (`(aMilli * bMilli) / 1000`). */
+export function multiplyMilliInt(aMilli: number, bMilli: number): number {
+  const a = Number.isFinite(aMilli) ? Math.trunc(aMilli) : 0;
+  const b = Number.isFinite(bMilli) ? Math.trunc(bMilli) : 0;
+  const res = Math.trunc(Math.imul(a, b) / 1000);
+  return res === 0 ? 0 : res;
+}
 
 export type LexicalPos = 'NOUN' | 'PRON' | 'VERB' | 'ADJ' | 'ADV' | 'ADP' | 'CONJ' | 'DET' | 'INTJ';
 export const ALL_NINE_LEXICAL_POS: readonly LexicalPos[] = [
@@ -74,6 +113,7 @@ export interface SigAntonymPenalty {
 export interface SigAffinityScore {
   sig: string;
   score: number;
+  scoreMilli?: number;
   directScore: number;
   neighborScore: number;
   antonymPenalty: number;
@@ -99,6 +139,7 @@ export interface ScoredSlotCandidate {
   pos: LexicalPos;
   sig: string;
   score: number;
+  scoreMilli?: number;
   positiveScore: number;
   negativePenalty: number;
   reasons: string[];
@@ -2399,29 +2440,61 @@ export class YggdrasilLexicalGraph {
     }
   }
 
+  protected hasSynsetRaw(cleanId: string): boolean {
+    return this.synsets.has(cleanId);
+  }
+
+  protected getSynsetRaw(cleanId: string): Readonly<LexicalSynsetNode> | undefined {
+    return this.synsets.get(cleanId);
+  }
+
+  protected iterateSynsetsRaw(): IterableIterator<Readonly<LexicalSynsetNode>> {
+    return this.synsets.values();
+  }
+
+  protected getSynsetCountRaw(): number {
+    return this.synsets.size;
+  }
+
+  protected lookupSurfaceIdsRaw(cleanWord: string): readonly string[] {
+    return hasOwn(this.surfaceToSynsetIds, cleanWord) ? this.surfaceToSynsetIds[cleanWord] : [];
+  }
+
+  protected getAntonymsRaw(cleanWord: string): readonly string[] {
+    return hasOwn(this.antonymPairs, cleanWord) ? this.antonymPairs[cleanWord] : [];
+  }
+
+  protected getKnownSigCountRaw(): number {
+    return this.knownSigCount;
+  }
+
+  public createOverlayView(options: LexicalOverlayViewOptions = {}): LexicalOverlayView {
+    return new LexicalOverlayView(this, options);
+  }
+
   public peekSynset(id: string): Readonly<LexicalSynsetNode> | undefined {
     const clean = toAsciiLower(String(id ?? '').trim());
-    return this.synsets.get(clean);
+    return this.getSynsetRaw(clean);
   }
 
   public forEachSynset(visitor: (node: Readonly<LexicalSynsetNode>) => void): void {
-    for (const node of this.synsets.values()) {
+    for (const node of this.iterateSynsetsRaw()) {
       visitor(node);
     }
   }
 
   public get size(): number {
-    return this.synsets.size;
+    return this.getSynsetCountRaw();
   }
 
   public getSynset(id: string): LexicalSynsetNode | undefined {
     const clean = toAsciiLower(String(id ?? '').trim());
-    const found = this.synsets.get(clean);
-    return found ? cloneSynset(found) : undefined;
+    const found = this.getSynsetRaw(clean);
+    return found ? cloneSynset(found as LexicalSynsetNode) : undefined;
   }
 
   public listSynsets(): LexicalSynsetNode[] {
-    return Array.from(this.synsets.values()).map(cloneSynset);
+    return Array.from(this.iterateSynsetsRaw()).map((n) => cloneSynset(n as LexicalSynsetNode));
   }
 
   private registerSurface(surface: string, synsetId: string): void {
@@ -2434,7 +2507,7 @@ export class YggdrasilLexicalGraph {
     }
   }
 
-  private isSyntheticStubNode(s: LexicalSynsetNode): boolean {
+  private isSyntheticStubNode(s: Readonly<LexicalSynsetNode>): boolean {
     if (s.status === 'tbd' || s.id.endsWith('.part') || s.tags.includes('auto-hypernym')) {
       return true;
     }
@@ -2442,13 +2515,13 @@ export class YggdrasilLexicalGraph {
     return /^Component\/phase of\b/i.test(g) || /^Taxonomic category containing\b/i.test(g);
   }
 
-  private resolveEffectiveSigInternal(synset: LexicalSynsetNode): string {
+  private resolveEffectiveSigInternal(synset: Readonly<LexicalSynsetNode>): string {
     if (synset.sig && synset.sig !== 'CPT') return synset.sig;
     const visited = new Set<string>([synset.id]);
     let curId = synset.hypernymId;
     while (curId && !visited.has(curId)) {
       visited.add(curId);
-      const parent = this.synsets.get(curId);
+      const parent = this.getSynsetRaw(curId);
       if (!parent) break;
       if (parent.sig && parent.sig !== 'CPT') return parent.sig;
       curId = parent.hypernymId;
@@ -2726,7 +2799,7 @@ export class YggdrasilLexicalGraph {
       }
     };
 
-    for (const s of this.synsets.values()) {
+    for (const s of this.iterateSynsetsRaw()) {
       if (s.status === 'tbd' || ROOT_SYNSET_IDS.has(s.id) || this.isSyntheticStubNode(s)) continue;
       const base = toAsciiLower(s.lemma.trim());
       if (s.pos === 'DET') {
@@ -2789,7 +2862,7 @@ export class YggdrasilLexicalGraph {
   public getAntonyms(word: string): string[] {
     const clean = normalizeToken(word);
     if (!clean) return [];
-    const direct = hasOwn(this.antonymPairs, clean) ? [...this.antonymPairs[clean]] : [];
+    const direct = [...this.getAntonymsRaw(clean)];
     const syn = this.lookupSynsetsForWord(clean)[0];
     if (syn) {
       for (const a of syn.antonyms) {
@@ -2801,12 +2874,13 @@ export class YggdrasilLexicalGraph {
 
   public getWordSigAffinities(
     word: string,
-  ): Array<{ sig: string; weight: number; negativeWeights?: Array<{ sig: string; weight: number; opposes: string }> }> {
+  ): Array<{ sig: string; weight: number; weightMilli?: number; negativeWeights?: Array<{ sig: string; weight: number; opposes: string }> }> {
     const clean = word.trim().toLowerCase();
     const posKey = this.lookupAffinityMapKey(this.wordSigRawWeights, clean);
     const out: Array<{
       sig: string;
       weight: number;
+      weightMilli?: number;
       negativeWeights?: Array<{ sig: string; weight: number; opposes: string }>;
     }> = [];
     const negKey = this.lookupAffinityMapKey(this.wordSigNegativeWeights, clean);
@@ -2827,9 +2901,11 @@ export class YggdrasilLexicalGraph {
         if (!hasOwn(rawMap, sig)) continue;
         const r = rawMap[sig];
         const w = Math.log(1 + r) * (r / (total + 1.5)) * icf;
+        const weightMilli = quantizeToMilliInt(w);
         out.push({
           sig,
-          weight: Math.round(w * 1000) / 1000,
+          weight: weightMilli / 1000,
+          weightMilli,
           ...(negList.length > 0 ? { negativeWeights: negList } : {}),
         });
       }
@@ -2931,9 +3007,11 @@ export class YggdrasilLexicalGraph {
       const pens = (hasOwn(penaltiesDetailMap, sig) ? penaltiesDetailMap[sig] : [])
         .sort((a, b) => b.weight - a.weight || compareCodeUnit(a.token, b.token))
         .slice(0, 4);
+      const scoreMilli = quantizeToMilliInt(d + n - p);
       results.push({
         sig,
-        score: Math.round((d + n - p) * 1000) / 1000,
+        score: scoreMilli / 1000,
+        scoreMilli,
         directScore: Math.round(d * 1000) / 1000,
         neighborScore: Math.round(n * 1000) / 1000,
         antonymPenalty: Math.round(p * 1000) / 1000,
@@ -2980,7 +3058,7 @@ export class YggdrasilLexicalGraph {
     const seenLemmas = new Set<string>();
     const requestedRole = options.roleTag ? options.roleTag.trim().toLowerCase() : '';
 
-    for (const s of this.synsets.values()) {
+    for (const s of this.iterateSynsetsRaw()) {
       if (s.pos !== pos) continue;
       if (this.isSyntheticStubNode(s) || ROOT_SYNSET_IDS.has(s.id)) continue;
       if (s.tags.includes('auxiliary') && requestedRole !== 'auxiliary') continue;
@@ -3072,13 +3150,15 @@ export class YggdrasilLexicalGraph {
         }
       }
 
-      const netScore = Math.round((positiveScore - negativePenalty) * 1000) / 1000;
+      const netScoreMilli = quantizeToMilliInt(positiveScore - negativePenalty);
+      const netScore = netScoreMilli / 1000;
       scored.push({
         lemma: s.lemma.replace(/_/g, ' '),
         synsetId: s.id,
         pos: s.pos,
         sig: effSig,
         score: netScore,
+        scoreMilli: netScoreMilli,
         positiveScore: Math.round(positiveScore * 1000) / 1000,
         negativePenalty: Math.round(negativePenalty * 1000) / 1000,
         reasons,
@@ -3091,30 +3171,32 @@ export class YggdrasilLexicalGraph {
 
   public lookupSynsetsForWord(word: string, posFilter?: LexicalPos): LexicalSynsetNode[] {
     const clean = normalizeToken(word);
-    if (!clean || !hasOwn(this.surfaceToSynsetIds, clean)) return [];
-    const ids = this.surfaceToSynsetIds[clean];
+    if (!clean) return [];
+    const ids = this.lookupSurfaceIdsRaw(clean);
+    if (ids.length === 0) return [];
     const out: LexicalSynsetNode[] = [];
     for (const id of ids) {
-      const node = this.synsets.get(id);
+      const node = this.getSynsetRaw(id);
       if (!node) continue;
       if (posFilter && node.pos !== posFilter) continue;
-      out.push(cloneSynset(node));
+      out.push(cloneSynset(node as LexicalSynsetNode));
     }
     return out;
   }
 
   public lookupLemmaAndPos(word: string): { lemma: string; pos: LexicalPos; synsetId: string; arity?: number } | null {
     const clean = normalizeToken(word);
-    if (!clean || !hasOwn(this.surfaceToSynsetIds, clean)) return null;
-    const ids = this.surfaceToSynsetIds[clean];
+    if (!clean) return null;
+    const ids = this.lookupSurfaceIdsRaw(clean);
+    if (ids.length === 0) return null;
     // Prefer exact lemma match first, then first registered sense
     for (const id of ids) {
-      const n = this.synsets.get(id);
+      const n = this.getSynsetRaw(id);
       if (n && n.lemma === clean) {
         return { lemma: n.lemma, pos: n.pos, synsetId: n.id, ...(n.arity !== undefined ? { arity: n.arity } : {}) };
       }
     }
-    const first = this.synsets.get(ids[0]);
+    const first = this.getSynsetRaw(ids[0]);
     if (!first) return null;
     return { lemma: first.lemma, pos: first.pos, synsetId: first.id, ...(first.arity !== undefined ? { arity: first.arity } : {}) };
   }
@@ -3122,12 +3204,12 @@ export class YggdrasilLexicalGraph {
   public walkHypernymChain(synsetId: string): LexicalSynsetNode[] {
     const chain: LexicalSynsetNode[] = [];
     const visited = new Set<string>();
-    let curId: string | null = synsetId.toLowerCase();
+    let curId: string | null = toAsciiLower(synsetId);
     while (curId && !visited.has(curId)) {
       visited.add(curId);
-      const node = this.synsets.get(curId);
+      const node = this.getSynsetRaw(curId);
       if (!node) break;
-      chain.push(cloneSynset(node));
+      chain.push(cloneSynset(node as LexicalSynsetNode));
       curId = node.hypernymId;
     }
     return chain;
@@ -3151,7 +3233,7 @@ export class YggdrasilLexicalGraph {
     const seen = new Set<string>();
     for (const node of chain) {
       for (const pid of node.meronymPartIds) {
-        const partNode = this.synsets.get(pid);
+        const partNode = this.getSynsetRaw(pid);
         const label = partNode ? partNode.lemma : pid.replace(/\.(?:[nvrapcdi]|prn)\.\d+$/, '');
         if (!seen.has(label)) {
           seen.add(label);
@@ -3171,8 +3253,8 @@ export class YggdrasilLexicalGraph {
   }
 
   public collectDescendantHyponyms(rootSynsetId: string): string[] {
-    const cleanRoot = rootSynsetId.toLowerCase();
-    const rootNode = this.synsets.get(cleanRoot) ?? this.disambiguateWordSense(rootSynsetId);
+    const cleanRoot = toAsciiLower(rootSynsetId);
+    const rootNode = this.getSynsetRaw(cleanRoot) ?? this.disambiguateWordSense(rootSynsetId);
     if (!rootNode) return [];
     const out: string[] = [];
     const seen = new Set<string>();
@@ -3181,7 +3263,7 @@ export class YggdrasilLexicalGraph {
       const cid = queue.shift()!;
       if (seen.has(cid)) continue;
       seen.add(cid);
-      const child = this.synsets.get(cid);
+      const child = this.getSynsetRaw(cid);
       if (!child) continue;
       out.push(child.lemma.replace(/_/g, ' '));
       for (const g of child.hyponymIds) queue.push(g);
@@ -3204,8 +3286,8 @@ export class YggdrasilLexicalGraph {
   ): LexicalSynsetNode | null {
     const clean = normalizeToken(word);
     if (!clean) return null;
-    if (this.synsets.has(clean)) {
-      return cloneSynset(this.synsets.get(clean)!);
+    if (this.hasSynsetRaw(clean)) {
+      return cloneSynset(this.getSynsetRaw(clean)! as LexicalSynsetNode);
     }
     const candidates = this.lookupSynsetsForWord(clean, options.pos);
     if (candidates.length === 0) return null;
@@ -3355,7 +3437,7 @@ export class YggdrasilLexicalGraph {
         }
       }
     }
-    const parentNode = synset.hypernymId ? this.synsets.get(synset.hypernymId) : undefined;
+    const parentNode = synset.hypernymId ? this.getSynsetRaw(synset.hypernymId) : undefined;
     const isAnimate =
       ANIMATE_SIG_SET.has(resolvedSig) ||
       chain.some((n) => n.lemma === 'animal' || n.lemma === 'person' || n.lemma === 'organism');
@@ -3387,7 +3469,7 @@ export class YggdrasilLexicalGraph {
       const upperTarget = targetArg.toUpperCase();
       const focusNode = targetArg ? this.disambiguateWordSense(targetArg) : null;
       const resolvedSig =
-        upperTarget && this.knownSigCount > 0 && /^[A-Z]{3,4}$/.test(upperTarget)
+        upperTarget && this.getKnownSigCountRaw() > 0 && /^[A-Z]{3,4}$/.test(upperTarget)
           ? upperTarget
           : focusNode
             ? this.resolveEffectiveSigInternal(focusNode)
@@ -3421,14 +3503,14 @@ export class YggdrasilLexicalGraph {
 
     if (rel === 'sig') {
       const upperSig = target.toUpperCase();
-      return Array.from(this.synsets.values())
+      return Array.from(this.iterateSynsetsRaw())
         .filter((s) => !this.isSyntheticStubNode(s) && this.resolveEffectiveSigInternal(s) === upperSig)
         .map((s) => s.lemma.replace(/_/g, ' '));
     }
 
     if (rel === 'pos') {
       const normPos = normalizeLexicalPos(target) ?? target.toUpperCase();
-      return Array.from(this.synsets.values())
+      return Array.from(this.iterateSynsetsRaw())
         .filter((s) => !this.isSyntheticStubNode(s) && s.pos === normPos)
         .map((s) => s.lemma.replace(/_/g, ' '));
     }
@@ -3436,7 +3518,7 @@ export class YggdrasilLexicalGraph {
     if (rel === 'tag' || rel === 'tags') {
       const cleanTag = normalizeToken(target);
       if (!cleanTag) return [];
-      return Array.from(this.synsets.values())
+      return Array.from(this.iterateSynsetsRaw())
         .filter((s) => !this.isSyntheticStubNode(s) && (s.tags.includes(cleanTag) || s.contextCueTags.includes(cleanTag)))
         .map((s) => s.lemma.replace(/_/g, ' '));
     }
@@ -3487,7 +3569,7 @@ export class YggdrasilLexicalGraph {
   ): CoreCardRecord | null {
     const node =
       typeof synsetOrWord === 'string'
-        ? this.synsets.get(synsetOrWord.toLowerCase()) ?? this.disambiguateWordSense(synsetOrWord)
+        ? this.getSynsetRaw(toAsciiLower(synsetOrWord)) ?? this.disambiguateWordSense(synsetOrWord)
         : synsetOrWord;
     if (!node) return null;
 
@@ -3496,7 +3578,7 @@ export class YggdrasilLexicalGraph {
     const worldCode = options.worldCode ?? 'YGG';
     const creatorCode = options.creatorCode ?? 'ODIN';
     const nuid = synsetToNuid(node, worldCode, creatorCode);
-    const parentNode = node.hypernymId ? this.synsets.get(node.hypernymId) : undefined;
+    const parentNode = node.hypernymId ? this.getSynsetRaw(node.hypernymId) : undefined;
     const parentNuid = parentNode ? synsetToNuid(parentNode, worldCode, creatorCode) : null;
     const meronyms = this.collectInheritedMeronyms(node.id);
     const phylumPath = this.buildPhylumPath(chain);
@@ -3556,7 +3638,7 @@ export class YggdrasilLexicalGraph {
     synsetId: string,
     options: { worldCode?: string; creatorCode?: string } = {},
   ): CoreLinkRecord[] {
-    const node = this.synsets.get(synsetId.toLowerCase());
+    const node = this.getSynsetRaw(toAsciiLower(synsetId));
     if (!node) return [];
     const wc = options.worldCode ?? 'YGG';
     const cc = options.creatorCode ?? 'ODIN';
@@ -3564,7 +3646,7 @@ export class YggdrasilLexicalGraph {
     const links: CoreLinkRecord[] = [];
 
     if (node.hypernymId) {
-      const parent = this.synsets.get(node.hypernymId);
+      const parent = this.getSynsetRaw(node.hypernymId);
       if (parent) {
         links.push({
           id: `ygg-lex-isa-${node.id}-${parent.id}`,
@@ -3577,7 +3659,7 @@ export class YggdrasilLexicalGraph {
       }
     }
     for (const partId of node.meronymPartIds) {
-      const part = this.synsets.get(partId);
+      const part = this.getSynsetRaw(partId);
       links.push({
         id: `ygg-lex-part-${node.id}-${partId}`,
         sourceNuid: srcNuid,
@@ -3588,7 +3670,7 @@ export class YggdrasilLexicalGraph {
       });
     }
     for (const wholeId of node.holonymIds) {
-      const whole = this.synsets.get(wholeId);
+      const whole = this.getSynsetRaw(wholeId);
       if (whole) {
         links.push({
           id: `ygg-lex-whole-${node.id}-${whole.id}`,
@@ -3613,7 +3695,7 @@ export class YggdrasilLexicalGraph {
   ): CognitiveNodeView | null {
     const node =
       typeof synsetOrWord === 'string'
-        ? this.synsets.get(synsetOrWord.toLowerCase()) ?? this.disambiguateWordSense(synsetOrWord)
+        ? this.getSynsetRaw(toAsciiLower(synsetOrWord)) ?? this.disambiguateWordSense(synsetOrWord)
         : synsetOrWord;
     if (!node) return null;
 
@@ -3831,7 +3913,7 @@ export class YggdrasilLexicalGraph {
    */
   public toDirectedGraphIndex(): DirectedGraphIndex {
     const lines: string[] = [];
-    for (const s of this.synsets.values()) {
+    for (const s of this.iterateSynsetsRaw()) {
       if (s.hypernymId) {
         lines.push(`[[${s.id}]] >>is_a>> [[${s.hypernymId}]]`);
       }
@@ -3855,7 +3937,7 @@ export class YggdrasilLexicalGraph {
     let cardCount = 0;
     let linkCount = 0;
     const seenLinkIds = new Set(world.links.map((l) => l.id));
-    for (const s of this.synsets.values()) {
+    for (const s of this.iterateSynsetsRaw()) {
       const card = this.toCoreCardRecord(s);
       if (!card) continue;
       world.cards.set(card.nuid, card);
@@ -3991,8 +4073,8 @@ export class YggdrasilLexicalGraph {
 
   private resolveHypernymNode(hypernymRef: string | null | undefined): LexicalSynsetNode | undefined {
     if (!hypernymRef) return undefined;
-    const clean = hypernymRef.trim().toLowerCase();
-    return this.synsets.get(clean) ?? this.disambiguateWordSense(clean) ?? undefined;
+    const clean = toAsciiLower(hypernymRef.trim());
+    return (this.getSynsetRaw(clean) as LexicalSynsetNode | undefined) ?? this.disambiguateWordSense(clean) ?? undefined;
   }
 
   /**
@@ -4153,7 +4235,7 @@ export class YggdrasilLexicalGraph {
 
     // 3. Meronym structural component tags
     for (const rawPart of (input.meronymParts ?? []).slice(0, 5)) {
-      const partNode = this.synsets.get(rawPart);
+      const partNode = this.getSynsetRaw(rawPart);
       const partLemma = normalizeToken(
         partNode ? partNode.lemma : String(rawPart).replace(/^part:/, '').replace(/\.(?:[nvrapcdi]|prn)\..*$/, ''),
       );
@@ -4240,18 +4322,18 @@ export class YggdrasilLexicalGraph {
     const rawHypernymNode = this.resolveHypernymNode(proposal.hypernymId);
     const hypernymNode =
       rawHypernymNode && rawHypernymNode.id.endsWith('.part') && proposal.targetSynsetId !== rawHypernymNode.id
-        ? this.synsets.get(defaultRootSynsetForPos(proposal.pos))
+        ? (this.getSynsetRaw(defaultRootSynsetForPos(proposal.pos)) as LexicalSynsetNode | undefined)
         : rawHypernymNode;
     const nextIdx = existingSamePos.length + 1;
-    const candidateId = (
+    const candidateId = toAsciiLower(
       proposal.targetSynsetId ??
       proposal.mergeIntoSynsetId ??
       (proposal.overwrite && existingSamePos.length > 0
         ? existingSamePos[0].id
-        : `${cleanLemma}.${posSuffix(proposal.pos)}.${String(nextIdx).padStart(2, '0')}`)
-    ).toLowerCase();
+        : `${cleanLemma}.${posSuffix(proposal.pos)}.${String(nextIdx).padStart(2, '0')}`),
+    );
 
-    const existingTarget = this.synsets.get(candidateId);
+    const existingTarget = this.getSynsetRaw(candidateId);
     if (!diagnosticCode && proposal.overwrite === true && isSeedSynset(existingTarget)) {
       diagnosticCode = 'LS-LEX-SEED-LOCK';
       reasons.push(
@@ -4287,7 +4369,7 @@ export class YggdrasilLexicalGraph {
     const unmaterializedPartTags: string[] = [];
     const normalizedMeronymIds: string[] = [];
     for (const m of rawMeronyms) {
-      if (this.synsets.has(m)) {
+      if (this.hasSynsetRaw(m)) {
         normalizedMeronymIds.push(m);
         continue;
       }
@@ -4433,7 +4515,7 @@ export class YggdrasilLexicalGraph {
       : `YGG-${resolvedSig || 'CPT'}-${toNuidSegment(cleanLemma)}-FE-REJ`;
 
     const proposalRecord: CoreProposalRecord = {
-      id: `prop-${proposal.branchId ?? cleanLemma}-${this.synsets.size + 1}`,
+      id: `prop-${proposal.branchId ?? cleanLemma}-${this.getSynsetCountRaw() + 1}`,
       kind: proposalKind,
       status: ok ? 'approved' : 'rejected',
       targetNuid,
@@ -4667,12 +4749,15 @@ export class YggdrasilLexicalGraph {
     candidates: readonly LexicalAssimilationProposal[],
     options: { batchId?: string } = {},
   ): LexicalSpeculativeSwarmResult {
-    const batchId = options.batchId ?? `ygg-lex-batch-${normalizeToken(word)}-${this.synsets.size + 1}`;
+    const batchId = options.batchId ?? `ygg-lex-batch-${normalizeToken(word)}-${this.getSynsetCountRaw() + 1}`;
     const branches: LexicalSpeculativeBranchResult[] = candidates.map((cand, idx) => {
       const branchId = cand.branchId ?? `branch-${idx + 1}`;
       const actor = cand.actor ?? `agent:lex-${branchId}`;
-      // Score in isolation on a clone so no branch mutates active state during scoring
-      const sandbox = new YggdrasilLexicalGraph(this.exportSnapshot());
+      // Score in isolation on a thin copy-on-write overlay view (RT-05: zero full-graph clone)
+      const sandbox = new LexicalOverlayView(this, {
+        observerClearance: 'author-only',
+        containerId: `swarm-branch:${batchId}:${branchId}`,
+      });
       const evaluation = sandbox.evaluateLexicalProposal({ ...cand, branchId, actor });
       return { branchId, actor, proposal: cand, evaluation };
     });
@@ -4865,13 +4950,13 @@ export class YggdrasilLexicalGraph {
   public toLoreScript(wordOrSynsetId: string): string | null {
     const raw = toAsciiLower(String(wordOrSynsetId ?? '').trim());
     const clean = normalizeToken(wordOrSynsetId);
-    const node = this.synsets.get(raw) ?? this.synsets.get(clean) ?? this.lookupSynsetsForWord(clean)[0];
+    const node = this.getSynsetRaw(raw) ?? this.getSynsetRaw(clean) ?? this.lookupSynsetsForWord(clean)[0];
     if (!node) return null;
 
-    const parent = node.hypernymId ? this.synsets.get(node.hypernymId) : undefined;
+    const parent = node.hypernymId ? this.getSynsetRaw(node.hypernymId) : undefined;
     const parentLemma = parent?.lemma ?? 'entity';
     const meronymLemmas = node.meronymPartIds
-      .map((pid) => this.synsets.get(pid)?.lemma ?? pid.split('.')[0])
+      .map((pid) => this.getSynsetRaw(pid)?.lemma ?? pid.split('.')[0])
       .filter(Boolean);
     const lines = [
       `@CONCEPT:${node.lemma} {`,
@@ -4914,9 +4999,14 @@ export class YggdrasilLexicalGraph {
       const cloned = cloneSynset({ ...raw, id: normId });
       this.synsets.set(normId, cloned);
       if (cloned.hypernymId) {
-        const parent = this.synsets.get(toAsciiLower(cloned.hypernymId));
+        const parentKey = toAsciiLower(cloned.hypernymId);
+        const parent = this.synsets.get(parentKey);
         if (parent && !parent.hyponymIds.includes(normId)) {
-          parent.hyponymIds.push(normId);
+          // Copy-on-write parent update so external/shared references never mutate in place (RT-01)
+          this.synsets.set(parentKey, {
+            ...parent,
+            hyponymIds: [...parent.hyponymIds, normId],
+          });
         }
       }
       added += 1;
@@ -4928,9 +5018,9 @@ export class YggdrasilLexicalGraph {
   }
 
   public exportSnapshot(): YggdrasilLexiconSnapshot {
-    const synsets = Array.from(this.synsets.values())
+    const synsets = Array.from(this.iterateSynsetsRaw())
       .sort((a, b) => compareCodeUnit(a.id, b.id))
-      .map(cloneSynset);
+      .map((n) => cloneSynset(n as LexicalSynsetNode));
     return {
       version: 1,
       synsets,
@@ -4961,6 +5051,522 @@ export class YggdrasilLexicalGraph {
       }
     }
     this.rebuildIndices();
+  }
+}
+
+export interface LexicalOverlayLayer {
+  readonly containerId: string;
+  readonly boundary?: CoreNodeBoundary;
+  readonly addedSynsets: Map<string, LexicalSynsetNode>;
+  readonly extraHyponymIds: Map<string, string[]>;
+  readonly tombstones: Set<string>;
+  readonly deltaSurfaceToSynsetIds: Record<string, string[]>;
+  readonly deltaAntonymPairs: Record<string, string[]>;
+}
+
+export interface LexicalOverlayViewOptions {
+  readonly observerClearance?: FieldVisibility;
+  readonly containerId?: string;
+  readonly boundary?: CoreNodeBoundary;
+  readonly parentLayers?: readonly LexicalOverlayLayer[];
+  readonly maxChainDepth?: number;
+}
+
+function createEmptyOverlayLayer(
+  containerId: string,
+  boundary?: CoreNodeBoundary,
+): LexicalOverlayLayer {
+  return {
+    containerId,
+    ...(boundary ? { boundary } : {}),
+    addedSynsets: new Map<string, LexicalSynsetNode>(),
+    extraHyponymIds: new Map<string, string[]>(),
+    tombstones: new Set<string>(),
+    deltaSurfaceToSynsetIds: Object.create(null) as Record<string, string[]>,
+    deltaAntonymPairs: Object.create(null) as Record<string, string[]>,
+  };
+}
+
+function pushUniqueToDict(dict: Record<string, string[]>, rawKey: string, value: string): void {
+  const key = normalizeToken(rawKey);
+  if (!key) return;
+  const list = hasOwn(dict, key) ? dict[key] : [];
+  if (!list.includes(value)) {
+    list.push(value);
+    dict[key] = list;
+  }
+}
+
+/**
+ * True copy-on-write overlay view over a shared `YggdrasilLexicalGraph` base (RT-01 / RT-05).
+ * Never mutates base synsets or runs full `rebuildIndices()` on overlay writes.
+ * Merges only authorized layers passing `isContainerBoundaryVisibleToObserver()` (max depth 4).
+ */
+export class LexicalOverlayView extends YggdrasilLexicalGraph {
+  public readonly base: YggdrasilLexicalGraph;
+  public readonly observerClearance: FieldVisibility;
+  private readonly parentLayers: readonly LexicalOverlayLayer[];
+  private readonly ownLayer: LexicalOverlayLayer;
+  private readonly maxChainDepth: number;
+  private deltaRevision = 0;
+  private cachedClosedClassRevision = -1;
+  private cachedClosedClassSets: ClosedClassGrammarSets | null = null;
+
+  constructor(base: YggdrasilLexicalGraph, options: LexicalOverlayViewOptions = {}) {
+    super(undefined, { seedless: true });
+    this.base = base;
+    this.observerClearance = options.observerClearance ?? 'public';
+    this.maxChainDepth = Math.min(
+      MAX_OVERLAY_CHAIN_DEPTH,
+      Math.max(1, Math.trunc(options.maxChainDepth ?? MAX_OVERLAY_CHAIN_DEPTH)),
+    );
+    const parentSlice = Array.isArray(options.parentLayers)
+      ? options.parentLayers.slice(0, Math.max(0, this.maxChainDepth - 1))
+      : [];
+    this.parentLayers = parentSlice;
+    this.ownLayer = createEmptyOverlayLayer(
+      options.containerId ?? 'overlay:default',
+      options.boundary,
+    );
+  }
+
+  public getLayer(): LexicalOverlayLayer {
+    return this.ownLayer;
+  }
+
+  public forkChildView(options: Omit<LexicalOverlayViewOptions, 'parentLayers'> = {}): LexicalOverlayView {
+    return new LexicalOverlayView(this.base, {
+      observerClearance: options.observerClearance ?? this.observerClearance,
+      containerId: options.containerId,
+      boundary: options.boundary,
+      parentLayers: [...this.parentLayers, this.ownLayer],
+      maxChainDepth: options.maxChainDepth ?? this.maxChainDepth,
+    });
+  }
+
+  private getAuthorizedLayers(): LexicalOverlayLayer[] {
+    const out: LexicalOverlayLayer[] = [];
+    const total = this.parentLayers.length;
+    for (let i = 0; i < total && out.length < this.maxChainDepth; i += 1) {
+      const layer = this.parentLayers[i];
+      if (layer && isContainerBoundaryVisibleToObserver(layer.boundary, this.observerClearance)) {
+        out.push(layer);
+      }
+    }
+    if (
+      out.length < this.maxChainDepth &&
+      isContainerBoundaryVisibleToObserver(this.ownLayer.boundary, this.observerClearance)
+    ) {
+      out.push(this.ownLayer);
+    }
+    return out;
+  }
+
+  protected override getKnownSigCountRaw(): number {
+    return (this.base as unknown as { getKnownSigCountRaw(): number }).getKnownSigCountRaw();
+  }
+
+  protected override hasSynsetRaw(cleanId: string): boolean {
+    return this.getSynsetRaw(cleanId) !== undefined;
+  }
+
+  protected override getSynsetRaw(cleanId: string): Readonly<LexicalSynsetNode> | undefined {
+    const layers = this.getAuthorizedLayers();
+    let current: Readonly<LexicalSynsetNode> | undefined = this.base.peekSynset(cleanId);
+    let tombstoned = false;
+    let extraHyps: string[] | null = null;
+
+    for (let i = 0; i < layers.length; i += 1) {
+      const layer = layers[i];
+      if (layer.tombstones.has(cleanId)) {
+        current = undefined;
+        tombstoned = true;
+      }
+      const added = layer.addedSynsets.get(cleanId);
+      if (added) {
+        current = added;
+        tombstoned = false;
+      }
+      const layerExtra = layer.extraHyponymIds.get(cleanId);
+      if (layerExtra && layerExtra.length > 0) {
+        if (!extraHyps) extraHyps = [];
+        for (let j = 0; j < layerExtra.length; j += 1) {
+          const hid = layerExtra[j];
+          if (!extraHyps.includes(hid)) extraHyps.push(hid);
+        }
+      }
+    }
+
+    if (tombstoned || !current) return undefined;
+    if (!extraHyps) return current;
+
+    const liveExtras: string[] = [];
+    for (let i = 0; i < extraHyps.length; i += 1) {
+      const hid = extraHyps[i];
+      if (!current.hyponymIds.includes(hid) && !this.isTombstonedInLayers(hid, layers)) {
+        liveExtras.push(hid);
+      }
+    }
+    if (liveExtras.length === 0) return current;
+    return {
+      ...current,
+      hyponymIds: [...current.hyponymIds, ...liveExtras],
+    };
+  }
+
+  private isTombstonedInLayers(cleanId: string, layers: readonly LexicalOverlayLayer[]): boolean {
+    let tombstoned = false;
+    for (let i = 0; i < layers.length; i += 1) {
+      const layer = layers[i];
+      if (layer.tombstones.has(cleanId)) tombstoned = true;
+      if (layer.addedSynsets.has(cleanId)) tombstoned = false;
+    }
+    return tombstoned;
+  }
+
+  protected override *iterateSynsetsRaw(): IterableIterator<Readonly<LexicalSynsetNode>> {
+    const layers = this.getAuthorizedLayers();
+    const seen = new Set<string>();
+    const collected: Readonly<LexicalSynsetNode>[] = [];
+
+    this.base.forEachSynset((node) => {
+      seen.add(node.id);
+      const merged = this.getSynsetRaw(node.id);
+      if (merged) collected.push(merged);
+    });
+
+    for (let i = 0; i < layers.length; i += 1) {
+      for (const id of layers[i].addedSynsets.keys()) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const merged = this.getSynsetRaw(id);
+        if (merged) collected.push(merged);
+      }
+    }
+
+    for (let i = 0; i < collected.length; i += 1) {
+      yield collected[i];
+    }
+  }
+
+  protected override getSynsetCountRaw(): number {
+    let count = 0;
+    for (const _ of this.iterateSynsetsRaw()) count += 1;
+    return count;
+  }
+
+  protected override lookupSurfaceIdsRaw(cleanWord: string): readonly string[] {
+    const layers = this.getAuthorizedLayers();
+    const baseIds = (this.base as unknown as { lookupSurfaceIdsRaw(w: string): readonly string[] }).lookupSurfaceIdsRaw(cleanWord);
+    const out: string[] = [];
+    for (let i = 0; i < baseIds.length; i += 1) {
+      const id = baseIds[i];
+      if (!this.isTombstonedInLayers(id, layers) && !out.includes(id)) {
+        out.push(id);
+      }
+    }
+    for (let i = 0; i < layers.length; i += 1) {
+      const dict = layers[i].deltaSurfaceToSynsetIds;
+      if (!hasOwn(dict, cleanWord)) continue;
+      const list = dict[cleanWord];
+      for (let j = 0; j < list.length; j += 1) {
+        const id = list[j];
+        if (!this.isTombstonedInLayers(id, layers) && !out.includes(id)) {
+          out.push(id);
+        }
+      }
+    }
+    return out;
+  }
+
+  protected override getAntonymsRaw(cleanWord: string): readonly string[] {
+    const layers = this.getAuthorizedLayers();
+    const baseAnts = (this.base as unknown as { getAntonymsRaw(w: string): readonly string[] }).getAntonymsRaw(cleanWord);
+    const out: string[] = [...baseAnts];
+    for (let i = 0; i < layers.length; i += 1) {
+      const dict = layers[i].deltaAntonymPairs;
+      if (!hasOwn(dict, cleanWord)) continue;
+      const list = dict[cleanWord];
+      for (let j = 0; j < list.length; j += 1) {
+        if (!out.includes(list[j])) out.push(list[j]);
+      }
+    }
+    return out;
+  }
+
+  public override getWordSigAffinities(
+    word: string,
+  ): Array<{ sig: string; weight: number; weightMilli?: number; negativeWeights?: Array<{ sig: string; weight: number; opposes: string }> }> {
+    const baseAff = this.base.getWordSigAffinities(word);
+    const clean = toAsciiLower(word.trim());
+    const layers = this.getAuthorizedLayers();
+    let hasDelta = false;
+    for (let i = 0; i < layers.length; i += 1) {
+      if (hasOwn(layers[i].deltaSurfaceToSynsetIds, clean)) {
+        hasDelta = true;
+        break;
+      }
+    }
+    if (!hasDelta) return baseAff;
+
+    const merged = [...baseAff];
+    const seenSigs = new Set(merged.map((a) => a.sig));
+    for (const id of this.lookupSurfaceIdsRaw(clean)) {
+      const node = this.getSynsetRaw(id);
+      if (!node || !node.sig || seenSigs.has(node.sig)) continue;
+      seenSigs.add(node.sig);
+      const weightMilli = 500;
+      merged.push({ sig: node.sig, weight: weightMilli / 1000, weightMilli });
+    }
+    merged.sort((a, b) => b.weight - a.weight || compareCodeUnit(a.sig, b.sig));
+    return merged;
+  }
+
+  public override scoreTextSigAffinities(
+    input: string | readonly string[],
+    options: { posHint?: LexicalPos; includeNeighbors?: boolean; titleTokens?: readonly string[] } = {},
+  ): SigAffinityScore[] {
+    const baseScores = this.base.scoreTextSigAffinities(input, options);
+    const layers = this.getAuthorizedLayers();
+    let hasAdded = false;
+    for (let i = 0; i < layers.length; i += 1) {
+      if (layers[i].addedSynsets.size > 0) {
+        hasAdded = true;
+        break;
+      }
+    }
+    if (!hasAdded) return baseScores;
+
+    const tokens = new Set<string>();
+    const collect = (text: string) => {
+      const len = text.length;
+      let start = -1;
+      for (let i = 0; i <= len; i += 1) {
+        const code = i < len ? text.charCodeAt(i) : 0;
+        const isAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+        if (isAlpha) {
+          if (start === -1) start = i;
+        } else if (start !== -1) {
+          const wLen = i - start;
+          if (wLen >= 2 && wLen <= 24) tokens.add(toAsciiLower(text.slice(start, i)));
+          start = -1;
+        }
+      }
+    };
+    if (Array.isArray(input)) {
+      for (const piece of input) collect(String(piece ?? ''));
+    } else {
+      collect(String(input ?? ''));
+    }
+
+    const bySig = new Map<string, SigAffinityScore>();
+    for (const s of baseScores) {
+      bySig.set(s.sig, { ...s, contributors: [...s.contributors], antonymPenalties: [...s.antonymPenalties] });
+    }
+    for (const tok of tokens) {
+      if (AFFINITY_STOPWORDS.has(tok)) continue;
+      for (let i = 0; i < layers.length; i += 1) {
+        const dict = layers[i].deltaSurfaceToSynsetIds;
+        if (!hasOwn(dict, tok)) continue;
+        for (const id of dict[tok]) {
+          const node = layers[i].addedSynsets.get(id);
+          if (!node || !node.sig || node.status === 'tbd') continue;
+          const bonusMilli = 500;
+          const existing = bySig.get(node.sig);
+          if (existing) {
+            const nextMilli = quantizeToMilliInt(existing.score + bonusMilli / 1000);
+            existing.score = nextMilli / 1000;
+            existing.scoreMilli = nextMilli;
+            existing.directScore = Math.round((existing.directScore + bonusMilli / 1000) * 1000) / 1000;
+            if (!existing.contributors.some((c) => c.token === tok)) {
+              existing.contributors.push({ token: tok, weight: bonusMilli / 1000 });
+            }
+          } else {
+            bySig.set(node.sig, {
+              sig: node.sig,
+              score: bonusMilli / 1000,
+              scoreMilli: bonusMilli,
+              directScore: bonusMilli / 1000,
+              neighborScore: 0,
+              antonymPenalty: 0,
+              contributors: [{ token: tok, weight: bonusMilli / 1000 }],
+              antonymPenalties: [],
+            });
+          }
+        }
+      }
+    }
+    const out = Array.from(bySig.values());
+    out.sort((a, b) => b.score - a.score || b.directScore - a.directScore || compareCodeUnit(a.sig, b.sig));
+    return out;
+  }
+
+  public override getClosedClassGrammarSets(): ClosedClassGrammarSets {
+    const layers = this.getAuthorizedLayers();
+    let hasClosedClassDelta = false;
+    for (let i = 0; i < layers.length && !hasClosedClassDelta; i += 1) {
+      for (const s of layers[i].addedSynsets.values()) {
+        if (
+          s.pos === 'DET' || s.pos === 'PRON' || s.pos === 'ADP' ||
+          s.pos === 'CONJ' || s.pos === 'INTJ' ||
+          s.tags.includes('auxiliary') || s.tags.includes('negation')
+        ) {
+          hasClosedClassDelta = true;
+          break;
+        }
+      }
+    }
+    if (!hasClosedClassDelta) {
+      return this.base.getClosedClassGrammarSets();
+    }
+    if (this.cachedClosedClassSets && this.cachedClosedClassRevision === this.deltaRevision) {
+      return this.cachedClosedClassSets;
+    }
+    const baseSets = this.base.getClosedClassGrammarSets();
+    const determiners = new Set(baseSets.determiners);
+    const pronounsSubject = new Set(baseSets.pronounsSubject);
+    const pronounsPossessive = new Set(baseSets.pronounsPossessive);
+    const pronounsObject = new Set(baseSets.pronounsObject);
+    const pronounsAll = new Set(baseSets.pronounsAll);
+    const auxiliaries = new Set(baseSets.auxiliaries);
+    const prepositions = new Set(baseSets.prepositions);
+    const coordinatingConjunctions = new Set(baseSets.coordinatingConjunctions);
+    const subordinatingConjunctions = new Set(baseSets.subordinatingConjunctions);
+    const conjunctions = new Set(baseSets.conjunctions);
+    const interjections = new Set(baseSets.interjections);
+    const negations = new Set(baseSets.negations);
+
+    const addForms = (target: Set<string>, s: LexicalSynsetNode) => {
+      const b = toAsciiLower(s.lemma.trim());
+      if (b) target.add(b);
+      for (const inf of s.inflections) {
+        const ci = toAsciiLower(inf.trim());
+        if (ci) target.add(ci);
+      }
+    };
+    for (let i = 0; i < layers.length; i += 1) {
+      for (const s of layers[i].addedSynsets.values()) {
+        if (s.status === 'tbd' || ROOT_SYNSET_IDS.has(s.id)) continue;
+        if (s.pos === 'DET') addForms(determiners, s);
+        else if (s.pos === 'PRON') addForms(pronounsAll, s);
+        else if (s.pos === 'VERB' && s.tags.includes('auxiliary')) addForms(auxiliaries, s);
+        else if (s.pos === 'ADP') addForms(prepositions, s);
+        else if (s.pos === 'CONJ') {
+          addForms(conjunctions, s);
+          if (s.tags.includes('subordinating')) addForms(subordinatingConjunctions, s);
+          else addForms(coordinatingConjunctions, s);
+        } else if (s.pos === 'INTJ') addForms(interjections, s);
+        if (s.tags.includes('negation')) addForms(negations, s);
+      }
+    }
+    this.cachedClosedClassSets = {
+      determiners,
+      pronounsSubject,
+      pronounsPossessive,
+      pronounsObject,
+      pronounsAll,
+      auxiliaries,
+      prepositions,
+      coordinatingConjunctions,
+      subordinatingConjunctions,
+      conjunctions,
+      interjections,
+      negations,
+    };
+    this.cachedClosedClassRevision = this.deltaRevision;
+    return this.cachedClosedClassSets;
+  }
+
+  public override registerSynsetOverlay(
+    nodes: readonly LexicalSynsetNode[],
+    options: { overwriteExisting?: boolean } = {},
+  ): { added: number; skipped: number } {
+    const overwrite = Boolean(options.overwriteExisting);
+    let added = 0;
+    let skipped = 0;
+    for (const raw of nodes) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.lemma !== 'string') {
+        skipped += 1;
+        continue;
+      }
+      const normId = toAsciiLower(raw.id.trim());
+      if (!normId) {
+        skipped += 1;
+        continue;
+      }
+      const existing = this.getSynsetRaw(normId);
+      if (existing && (!overwrite || isSeedSynset(existing as LexicalSynsetNode))) {
+        skipped += 1;
+        continue;
+      }
+      const cloned = cloneSynset({ ...raw, id: normId });
+      this.ownLayer.tombstones.delete(normId);
+      this.ownLayer.addedSynsets.set(normId, cloned);
+      if (cloned.hypernymId) {
+        const parentKey = toAsciiLower(cloned.hypernymId);
+        let extraList = this.ownLayer.extraHyponymIds.get(parentKey);
+        if (!extraList) {
+          extraList = [];
+          this.ownLayer.extraHyponymIds.set(parentKey, extraList);
+        }
+        if (!extraList.includes(normId)) {
+          extraList.push(normId);
+        }
+      }
+      pushUniqueToDict(this.ownLayer.deltaSurfaceToSynsetIds, cloned.lemma, normId);
+      for (const syn of cloned.synonyms) {
+        pushUniqueToDict(this.ownLayer.deltaSurfaceToSynsetIds, syn, normId);
+      }
+      for (const inf of cloned.inflections) {
+        pushUniqueToDict(this.ownLayer.deltaSurfaceToSynsetIds, inf, normId);
+      }
+      for (const ant of cloned.antonyms) {
+        pushUniqueToDict(this.ownLayer.deltaAntonymPairs, cloned.lemma, normalizeToken(ant));
+        pushUniqueToDict(this.ownLayer.deltaAntonymPairs, ant, normalizeToken(cloned.lemma));
+      }
+      added += 1;
+    }
+    if (added > 0) {
+      this.deltaRevision += 1;
+    }
+    return { added, skipped };
+  }
+
+  public override deleteSynset(synsetId: string): boolean {
+    const cleanId = toAsciiLower(String(synsetId ?? '').trim());
+    if (!cleanId || ROOT_SYNSET_IDS.has(cleanId)) return false;
+    if (!this.hasSynsetRaw(cleanId)) return false;
+    this.ownLayer.addedSynsets.delete(cleanId);
+    this.ownLayer.tombstones.add(cleanId);
+    this.deltaRevision += 1;
+    return true;
+  }
+
+  public override commitLexicalProposal(proposal: LexicalAssimilationProposal): {
+    evaluation: LexicalProposalEvaluation;
+    committedSynset?: LexicalSynsetNode;
+    committedCard?: CoreCardRecord;
+    committedLinks?: CoreLinkRecord[];
+  } {
+    if (this.isLearningFrozen()) {
+      return super.commitLexicalProposal(proposal);
+    }
+    const evaluation = this.evaluateLexicalProposal(proposal);
+    if (!evaluation.ok || !evaluation.normalizedSynset) {
+      return { evaluation };
+    }
+    const next = evaluation.normalizedSynset;
+    const reg = this.registerSynsetOverlay([next], { overwriteExisting: Boolean(proposal.overwrite) });
+    if (reg.added === 0) {
+      return { evaluation };
+    }
+    const committed = this.getSynset(next.id)!;
+    return {
+      evaluation,
+      committedSynset: committed,
+      committedCard: this.toCoreCardRecord(committed)!,
+      committedLinks: this.toCoreLinks(committed.id),
+    };
   }
 }
 

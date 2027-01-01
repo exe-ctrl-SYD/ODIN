@@ -23,6 +23,7 @@ import {
   isLatinAnatomicalBinomial,
   listTemplateFields,
   preferEntitySurface,
+  quantizeUnitScoreToMilliInt,
   SIG_LOOKUP,
   singularizeCommonNounWord,
   stripTrailingPossessive,
@@ -3445,7 +3446,7 @@ export function chooseIngestSig(
       lexicalConceptMode: true,
       lexicon,
     });
-    if (scienceCls.sig && scienceCls.sig !== 'CPT' && scienceCls.sig !== 'LOR' && scienceCls.confidence >= 0.72) {
+    if (scienceCls.sig && scienceCls.sig !== 'CPT' && scienceCls.sig !== 'LOR' && quantizeUnitScoreToMilliInt(scienceCls.confidence) >= 720) {
       return scienceCls.sig;
     }
     const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name, lexicon }) : null;

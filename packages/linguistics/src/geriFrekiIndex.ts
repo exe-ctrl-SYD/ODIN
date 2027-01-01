@@ -4,6 +4,8 @@
 import {
   compareCodeUnit,
   getDefaultYggdrasilLexicon,
+  multiplyMilliInt,
+  quantizeUnitScoreToMilliInt,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { isLoopbackEndpoint } from './localModelBridge';
@@ -438,9 +440,9 @@ export class GeriFrekiIndex {
         neuralCos = Math.max(0, dot / (qNorm * Math.sqrt(entry.neuralNormSq)));
       }
       const baseScore = base ? base.scoreMilli : 0;
-      const neuralScore = Math.round(neuralCos * 1000);
+      const neuralScore = quantizeUnitScoreToMilliInt(neuralCos);
       const combined = baseScore > 0 && neuralScore > 0
-        ? Math.round(baseScore * 0.55 + neuralScore * 0.45)
+        ? Math.min(1000, multiplyMilliInt(baseScore, 550) + multiplyMilliInt(neuralScore, 450))
         : Math.max(baseScore, neuralScore);
       if (combined > 50) {
         blended.push({
@@ -517,7 +519,7 @@ export class GeriFrekiIndex {
       }
       const idfRatio = maxPossibleIdf > 0 ? Math.min(1, matchedIdf / maxPossibleIdf) : 0;
       const score = cosine * 0.45 + idfRatio * 0.45 + Math.min(0.28, titleBoost);
-      const scoreMilli = Math.max(0, Math.min(1000, Math.round(score * 1000)));
+      const scoreMilli = quantizeUnitScoreToMilliInt(score);
       if (scoreMilli > 50) {
         hits.push({ nuid: entry.nuid, title: entry.title, scoreMilli, matchedTerms });
       }
