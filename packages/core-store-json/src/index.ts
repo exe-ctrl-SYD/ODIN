@@ -5282,6 +5282,7 @@ export {
   DEFAULT_CODE_DIALECT_OVERLAY_MAX_SYMBOLS,
   extractSingleFileWithVor,
   extractSourceFileAst,
+  extractMarkdownSections,
   formatCallsPreview,
   getVorLanguageExtractor,
   indexRepositoryWithVor,
@@ -5289,6 +5290,7 @@ export {
   projectCodeDialectFrameOverlay,
   type CodeDialectFrameOverlayOptions,
   type CodeDialectFrameOverlayResult,
+  type VorMarkdownSection,
 } from './vorIndexer.js';
 export type {
   AstSymbolKind,

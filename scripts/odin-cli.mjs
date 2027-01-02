@@ -244,6 +244,7 @@ async function main() {
         '  --format <mmd|opml>          Output format for export',
         '  --order <bfs|dfs>            Traversal order for export (default: bfs)',
         '  --dry-run                    Run index-repo without writing to disk',
+        '  --include-docs               Index repo-root and docs/*.md Markdown headings into DOC cards (opt-in)',
         '  --out <file>                 Write export output to a file',
         '  -h, --help                   Show this help message',
       ].join('\n'),
@@ -471,7 +472,7 @@ async function main() {
     const useSelf = flags.self === '1';
     if (!repoArg && !useSelf) {
       console.error(
-        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--include-excluded-dirs a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
+        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--include-excluded-dirs a,b] [--max-files N] [--no-tests] [--include-docs] [--fresh] [--dry-run]',
       );
       process.exitCode = 1;
       return;
@@ -503,6 +504,7 @@ async function main() {
     }
     const maxFiles = maxFilesParsed.value;
     const includeTests = flags['no-tests'] !== '1';
+    const includeDocs = flags['include-docs'] === '1';
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
       ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
@@ -520,6 +522,7 @@ async function main() {
       const res = indexRepositoryWithVor({
         repoRoot,
         includeTests,
+        ...(includeDocs ? { includeDocs: true } : {}),
         maxFiles,
         ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
         ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
@@ -537,6 +540,7 @@ async function main() {
         serviceBox: normBox || null,
         includeRoots: res.includeRoots,
         includeTests,
+        ...(includeDocs ? { includeDocs: true, docFileCount: res.docFileCount ?? 0, docSectionCount: res.docSectionCount ?? 0 } : {}),
         followIncludes,
         maxFiles,
         truncatedByCap: res.truncatedByCap,
@@ -563,6 +567,7 @@ async function main() {
       includeExcludedDirs,
       maxFiles,
       includeTests,
+      ...(includeDocs ? { includeDocs: true } : {}),
       followIncludes,
       includeSearchPaths,
       fresh: flags.fresh === '1',
