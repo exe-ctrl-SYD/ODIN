@@ -2,6 +2,7 @@
 // @intent: Public barrel exports for Odin's Data-Oriented Unified Cognitive Core subsystems.
 
 export * from './arena';
+export * from './counterfactualRollout';
 export * from './nameFold';
 export * from './factHistory';
 export * from './fuzzy';

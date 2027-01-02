@@ -435,3 +435,29 @@ export function runEpistemicTopographyScout(
     },
   };
 }
+
+/**
+ * Orders candidate causal/rollout IDs by epistemic topography leverage so rain-shadowed
+ * blind spots and erosion basins are probed first, tie-broken strictly by `compareCodeUnit`.
+ */
+export function orderCandidateIdsByEpistemicTopography(
+  report: EpistemicTopographyReport,
+  candidateIds: readonly string[],
+): string[] {
+  const rankById = new Map<string, number>();
+  for (let i = 0; i < report.rainShadowedCards.length; i += 1) {
+    const nuid = report.rainShadowedCards[i].nuid;
+    if (!rankById.has(nuid)) rankById.set(nuid, 0);
+  }
+  for (let i = 0; i < report.erosionBasins.length; i += 1) {
+    const nuid = report.erosionBasins[i].nuid;
+    if (!rankById.has(nuid)) rankById.set(nuid, 1);
+  }
+  return candidateIds
+    .slice()
+    .sort((a, b) => {
+      const ra = rankById.get(a) ?? 2;
+      const rb = rankById.get(b) ?? 2;
+      return ra - rb || compareCodeUnit(a, b);
+    });
+}
