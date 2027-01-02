@@ -228,7 +228,8 @@ export type SleepJobKind =
   | 'discover_and_settle_tbd'
   | 'merge_duplicates'
   | 'compact_and_seal'
-  | 'consolidate_lexicon';
+  | 'consolidate_lexicon'
+  | 'mine_residual_schemas';
 
 export interface SleepImmuneCheckInput {
   action:
@@ -563,6 +564,181 @@ export interface SleepCycleStepInput {
   quarantineTracker?: ProvisionalQuarantineTracker;
   /** Prune unreferenced expired synthetic stubs with zero incoming receipts (default true when consolidation runs). */
   pruneExpiredLexicalStubs?: boolean;
+  /** Wave W5 Leap 3 MDL residual schema miner kill-switch (default true when receipts supplied). */
+  enableResidualSchemaMiner?: boolean;
+  /** Optional bounded residual mismatch receipts grouped by (mismatchClass, role, overlayTier). */
+  residualReceipts?: readonly ResidualReceiptInput[];
+  /** Optional additional existing schema axis names to suppress duplicates. */
+  existingSchemaAxes?: ReadonlySet<string>;
+}
+
+export type SchemaProposalPrimitiveKind = 'edge' | 'enum' | 'int_range' | 'invariant_rule';
+
+export interface ResidualReceiptInput {
+  readonly receiptId: string;
+  readonly mismatchClass: string;
+  readonly role: string;
+  readonly overlayTier: string;
+  readonly sourceFamilyId: string;
+  readonly candidateAxisName: string;
+  readonly primitiveKind: SchemaProposalPrimitiveKind;
+  readonly schemaBytesEstimate?: number;
+}
+
+export interface SchemaProposal {
+  readonly proposalId: string;
+  readonly status: 'proposed';
+  readonly shadowBlock: true;
+  readonly candidatePrimitiveId: string;
+  readonly primitiveKind: SchemaProposalPrimitiveKind;
+  readonly bucketKey: string;
+  readonly failuresCollapsed: number;
+  readonly schemaBytesAdded: number;
+  readonly compressionGain: number;
+  readonly distinctOriginCount: number;
+  readonly witnessReceiptIds: readonly string[];
+  readonly counterexampleCheckPassed: boolean;
+}
+
+export interface ResidualSchemaMiningReport {
+  readonly enabled: boolean;
+  readonly receiptsInspected: number;
+  readonly proposals: readonly SchemaProposal[];
+  readonly rejectedNoiseCount: number;
+  readonly suppressedDuplicates: readonly string[];
+}
+
+export const BUILTIN_LEXICAL_FRAME_AXES: ReadonlySet<string> = new Set([
+  'id', 'lemma', 'pos', 'gloss', 'sig', 'hypernymid', 'hyponymids', 'meronympartids',
+  'holonymids', 'synonyms', 'antonyms', 'inflections', 'tags', 'contextcuetags',
+  'arity', 'hassurfaceanchor', 'preconditions', 'effects', 'primarymaterial',
+  'sizecategory', 'troponymof', 'entails', 'causes', 'derivesfrom', 'registerpolarity',
+  'status', 'provenance',
+]);
+
+/**
+ * Wave W5 Frontier Leap 3: Deterministic MDL residual schema miner over bounded
+ * mismatch receipts. Groups strictly by `(mismatchClass, role, overlayTier)` with
+ * `compareCodeUnit` (zero ML clustering) and emits `shadowBlock: true` `SchemaProposal`
+ * entries only when `>= minIndependentOrigins` (default 3) independent `sourceFamilyId`
+ * origins exist and `compressionGain = failuresCollapsed - schemaBytesAdded > 0`.
+ */
+export function mineResidualSchemaProposals(options: {
+  readonly receipts: readonly ResidualReceiptInput[];
+  readonly lexicon?: YggdrasilLexicalGraph;
+  readonly existingSchemaAxes?: ReadonlySet<string>;
+  readonly minIndependentOrigins?: number;
+  readonly enableResidualSchemaMiner?: boolean;
+}): ResidualSchemaMiningReport {
+  if (options.enableResidualSchemaMiner === false) {
+    return {
+      enabled: false,
+      receiptsInspected: 0,
+      proposals: [],
+      rejectedNoiseCount: 0,
+      suppressedDuplicates: [],
+    };
+  }
+
+  const minOrigins = Math.max(2, Math.trunc(options.minIndependentOrigins ?? 3));
+  const bounded = options.receipts.slice(0, DEFAULT_RECEIPT_RING_CAP);
+  const buckets = new Map<string, ResidualReceiptInput[]>();
+
+  for (let i = 0; i < bounded.length; i += 1) {
+    const r = bounded[i];
+    if (!r || !r.mismatchClass || !r.role || !r.overlayTier) continue;
+    const key = `${toAsciiLower(sanitizeCreditKey(r.mismatchClass))}::${toAsciiLower(sanitizeCreditKey(r.role))}::${toAsciiLower(sanitizeCreditKey(r.overlayTier))}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(r);
+  }
+
+  const existingLower = new Set<string>(BUILTIN_LEXICAL_FRAME_AXES);
+  if (options.existingSchemaAxes) {
+    for (const ax of options.existingSchemaAxes) {
+      existingLower.add(toAsciiLower(String(ax ?? '').trim()));
+    }
+  }
+
+  const sortedBucketKeys = Array.from(buckets.keys()).sort(compareCodeUnit);
+  const proposals: SchemaProposal[] = [];
+  const suppressedDuplicates: string[] = [];
+  let rejectedNoiseCount = 0;
+
+  for (let i = 0; i < sortedBucketKeys.length; i += 1) {
+    const bucketKey = sortedBucketKeys[i];
+    const items = buckets.get(bucketKey)!;
+    const origins = new Set<string>();
+    const witnesses: string[] = [];
+    let schemaBytesAdded = 2;
+    let candidateAxisRaw = '';
+    let primitiveKind: SchemaProposalPrimitiveKind = items[0].primitiveKind;
+
+    for (let j = 0; j < items.length; j += 1) {
+      const it = items[j];
+      const sf = sanitizeCreditKey(it.sourceFamilyId);
+      if (sf) origins.add(sf);
+      witnesses.push(sanitizeCreditKey(it.receiptId));
+      if (!candidateAxisRaw && it.candidateAxisName) candidateAxisRaw = sanitizeCreditKey(it.candidateAxisName);
+      if (typeof it.schemaBytesEstimate === 'number' && Number.isFinite(it.schemaBytesEstimate) && it.schemaBytesEstimate > 0) {
+        schemaBytesAdded = Math.max(schemaBytesAdded, Math.trunc(it.schemaBytesEstimate));
+      }
+    }
+
+    witnesses.sort(compareCodeUnit);
+    const axisLow = toAsciiLower(candidateAxisRaw);
+    if (!axisLow || existingLower.has(axisLow)) {
+      if (axisLow) suppressedDuplicates.push(axisLow);
+      rejectedNoiseCount += items.length;
+      continue;
+    }
+
+    const failuresCollapsed = items.length;
+    const compressionGain = failuresCollapsed - schemaBytesAdded;
+    if (origins.size < minOrigins || compressionGain <= 0) {
+      rejectedNoiseCount += items.length;
+      continue;
+    }
+
+    let counterexampleCheckPassed = true;
+    if (options.lexicon) {
+      const ev = options.lexicon.evaluateLexicalProposal({
+        lemma: `schema_probe_${axisLow.replace(/[^a-z0-9_]+/g, '_')}`,
+        pos: 'NOUN',
+        gloss: `Counterexample dry-run check for proposed axis ${candidateAxisRaw}.`,
+        hypernymId: 'entity.n.01',
+        materializeMeronymStubs: false,
+      });
+      counterexampleCheckPassed = ev.ok;
+    }
+
+    proposals.push({
+      proposalId: `schema-prop:${bucketKey}:${axisLow}`,
+      status: 'proposed',
+      shadowBlock: true,
+      candidatePrimitiveId: axisLow,
+      primitiveKind,
+      bucketKey,
+      failuresCollapsed,
+      schemaBytesAdded,
+      compressionGain,
+      distinctOriginCount: origins.size,
+      witnessReceiptIds: witnesses,
+      counterexampleCheckPassed,
+    });
+  }
+
+  suppressedDuplicates.sort(compareCodeUnit);
+  return {
+    enabled: true,
+    receiptsInspected: bounded.length,
+    proposals,
+    rejectedNoiseCount,
+    suppressedDuplicates,
+  };
 }
 
 export interface SleepLexiconConsolidationReport {
@@ -716,6 +892,7 @@ export interface SleepCycleStepResult {
     meanHeatMilli: number | null;
   };
   lexiconConsolidation?: SleepLexiconConsolidationReport;
+  residualSchemaMining?: ResidualSchemaMiningReport;
   organTelemetry?: {
     toggles: PantheonOrganToggles;
     skollHatiFired: boolean;
@@ -1978,6 +2155,7 @@ function createEmptySummary(): SleepCycleStepSummary {
       merge_duplicates: 0,
       compact_and_seal: 0,
       consolidate_lexicon: 0,
+      mine_residual_schemas: 0,
     },
   };
 }
@@ -2725,12 +2903,17 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         input.quarantineTracker,
     );
 
+  const hasResidualMiningWork =
+    input.enableResidualSchemaMiner !== false &&
+    Boolean(input.residualReceipts && input.residualReceipts.length > 0);
+
   if (
     !dirtyInfo.fullScan &&
     dirtyInfo.neighborhoodNuids.length === 0 &&
     dirtyInfo.changedLinkIds.length === 0 &&
     !hasUntriagedWorkingBuffer &&
-    !hasLexiconConsolidationWork
+    !hasLexiconConsolidationWork &&
+    !hasResidualMiningWork
   ) {
     const idleSchedule = computeAdaptiveSleepSchedule({
       world,
@@ -2841,6 +3024,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     merge_duplicates: 0,
     compact_and_seal: 0,
     consolidate_lexicon: 0,
+    mine_residual_schemas: 0,
   };
   const tryApply = (
     p: Omit<SleepProposal, 'applied' | 'blockedByImmune' | 'immuneVerdict'>,
@@ -5281,6 +5465,39 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     };
   }
 
+  // ── Wave W5 Leap 3: MDL Residual Schema Miner (stage-only, shadowBlock: true) ──
+  let residualSchemaMining: ResidualSchemaMiningReport | undefined;
+  if (input.enableResidualSchemaMiner === false) {
+    residualSchemaMining = mineResidualSchemaProposals({
+      receipts: [],
+      enableResidualSchemaMiner: false,
+    });
+  } else if (hasResidualMiningWork && input.residualReceipts) {
+    residualSchemaMining = mineResidualSchemaProposals({
+      receipts: input.residualReceipts,
+      lexicon,
+      existingSchemaAxes: input.existingSchemaAxes,
+      enableResidualSchemaMiner: true,
+    });
+    for (let i = 0; i < residualSchemaMining.proposals.length; i += 1) {
+      const sp = residualSchemaMining.proposals[i];
+      proposals.push({
+        id: sp.proposalId,
+        job: 'mine_residual_schemas',
+        confidenceMilli: Math.min(950, 500 + sp.compressionGain * 100),
+        summary: `Stage MDL schema proposal "${sp.candidatePrimitiveId}" (${sp.primitiveKind}, gain=${sp.compressionGain}, origins=${sp.distinctOriginCount})`,
+        safeToAutoApply: false,
+        applied: false,
+        blockedByImmune: false,
+        immuneVerdict: { allowed: true, severity: 'ok', reasons: [] },
+        detail: {
+          shadowBlock: true,
+          schemaProposal: sp,
+        },
+      });
+    }
+  }
+
   const finalized = finalizeReceiptAndQueue({
     bufferDropped: workingBufferDropped,
     proposalsList: proposals,
@@ -5296,6 +5513,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       appliedCount > 0 ||
       summary.workingBufferStaged > 0 ||
       workingBufferDropped > 0 ||
+      (residualSchemaMining !== undefined && residualSchemaMining.proposals.length > 0) ||
       (lexiconConsolidation !== undefined &&
         (lexiconConsolidation.contestedIds.length > 0 ||
           lexiconConsolidation.stagedPromotionIds.length > 0 ||
@@ -5319,6 +5537,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ...(templateMiningResult ? { templateMining: templateMiningResult } : {}),
     ...(stepBehavioralDecision ? { behavioralDecision: stepBehavioralDecision } : {}),
     ...(lexiconConsolidation ? { lexiconConsolidation } : {}),
+    ...(residualSchemaMining ? { residualSchemaMining } : {}),
     niflheimCooling: {
       active: Boolean(organToggles.niflheim && input.echoCooling),
       stepped: niflheimStepped,
