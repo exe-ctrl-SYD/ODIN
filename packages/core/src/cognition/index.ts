@@ -3,6 +3,7 @@
 
 export * from './arena';
 export * from './counterfactualRollout';
+export * from './curiosityQueue';
 export * from './nameFold';
 export * from './factHistory';
 export * from './fuzzy';
