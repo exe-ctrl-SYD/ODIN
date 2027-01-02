@@ -7,11 +7,15 @@ import {
   getCategoryForSig,
   getDefaultYggdrasilLexicon,
   normalizeLexicalPos,
+  normalizeLexicalRegister,
   openStream,
   parseLoreContext,
   quantizeToMilliInt,
+  toAsciiLower,
   type EvidencePacket,
   type LexicalPos,
+  type LexicalRegister,
+  type LexicalSynsetNode,
   type ScoredSlotCandidate,
   type YggdrasilLexicalGraph,
   type YggdrasilWordProfile,
@@ -19,8 +23,10 @@ import {
 import { analyzeProseWithSaga, type SagaProseAnalysis } from './sagaProseEngine';
 
 export const BRAGI_CODENAME = 'Bragi';
+export const MAX_BRAGI_SKIPPED_TBD_IDS = 32 as const;
 
 export type BragiGrammar = Record<string, string | readonly string[]>;
+export type YggdrasilBragiGrammar = BragiGrammar & { skippedTbdIds: string[] };
 
 export interface BragiExpansionResult {
   text: string;
@@ -28,6 +34,7 @@ export interface BragiExpansionResult {
   drawCount: number;
   bindings: Record<string, string>;
   abstained?: boolean;
+  skippedTbdIds?: string[];
 }
 
 const VOWELS = new Set(['a', 'e', 'i', 'o', 'u']);
@@ -197,9 +204,90 @@ function applyModifiers(
 
 const FORBIDDEN_BINDING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+const CASE_GRAMMAR_ROLES = new Set(['instrument', 'agent', 'patient', 'source', 'goal']);
+
+function formatFrameLabel(raw: string): string {
+  return String(raw ?? '').replace(/_/g, ' ').trim();
+}
+
+function recordIfTbdSynset(
+  lex: YggdrasilLexicalGraph,
+  ref: string,
+  skippedTbdSet: Set<string>,
+): LexicalSynsetNode | undefined {
+  const clean = toAsciiLower(ref.trim());
+  const node = lex.getSynset(clean) ?? lex.disambiguateWordSense(clean) ?? undefined;
+  if (node && node.status === 'tbd' && !node.id.endsWith('.part')) {
+    skippedTbdSet.add(node.id);
+  }
+  return node;
+}
+
+function collectDerivedMatchesForBragi(
+  lex: YggdrasilLexicalGraph,
+  target: { id: string; lemma: string },
+  affixRule: string,
+  skippedTbdSet: Set<string>,
+): string[] {
+  const ruleClean = toAsciiLower(affixRule.trim());
+  const matches: string[] = [];
+  const seen = new Set<string>();
+  lex.forEachSynset((s) => {
+    if (!s.derivesFrom) return;
+    if (ruleClean && toAsciiLower(s.derivesFrom.affixRuleId) !== ruleClean) return;
+    const baseClean = toAsciiLower(s.derivesFrom.baseId.trim());
+    let baseMatches = baseClean === target.id || baseClean === target.lemma;
+    if (!baseMatches) {
+      const baseNode = lex.peekSynset(baseClean);
+      if (baseNode && (baseNode.id === target.id || baseNode.lemma === target.lemma)) {
+        baseMatches = true;
+      }
+    }
+    if (!baseMatches) return;
+    if (s.status === 'tbd') {
+      if (!s.id.endsWith('.part')) skippedTbdSet.add(s.id);
+      return;
+    }
+    const label = formatFrameLabel(s.lemma);
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      matches.push(label);
+    }
+  });
+  return matches.sort(compareCodeUnit);
+}
+
+function extractCaseGrammarRoleValues(
+  node: LexicalSynsetNode,
+  role: string,
+): string[] {
+  const prefixes = [`${role}:`, `requires_${role}:`];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const sources = [
+    ...(node.preconditions ?? []),
+    ...node.tags,
+    ...node.contextCueTags,
+  ];
+  for (const entry of sources) {
+    const low = toAsciiLower(String(entry ?? '').trim());
+    for (const pfx of prefixes) {
+      if (low.startsWith(pfx)) {
+        const val = formatFrameLabel(String(entry).trim().slice(pfx.length));
+        if (val && !seen.has(val)) {
+          seen.add(val);
+          out.push(val);
+        }
+      }
+    }
+  }
+  return out.sort(compareCodeUnit);
+}
+
 /**
  * Expands a Tracery grammar deterministically using `@workspace/core`'s `openStream`.
- * Supports `[var:expr]` push, `[var:POP]` pop, `#rule#` expansion, and `#rule.mod1.mod2#` modifiers.
+ * Supports `[var:expr]` push, `[var:POP]` pop, `#rule#` expansion, `#rule.mod1.mod2#` modifiers,
+ * `#lex:...#` pool queries, and `#ygg:frame|morph|material|size|register(...)#` slot selectors.
  */
 export function expandBragiGrammar(
   grammar: BragiGrammar,
@@ -217,6 +305,7 @@ export function expandBragiGrammar(
   }
 
   const usedSymbols: string[] = [];
+  const skippedTbdSet = new Set<string>();
   let drawCount = 0;
 
   const pickOption = (key: string, options: readonly string[]): string => {
@@ -228,6 +317,180 @@ export function expandBragiGrammar(
     return options[idx] ?? options[0];
   };
 
+  const resolveArgValue = (rawArg: string): string => {
+    const trimmed = rawArg.trim();
+    if (!trimmed) return '';
+    const stack = stacks.get(trimmed);
+    if (stack && stack.length > 0) return stack[stack.length - 1];
+    return trimmed;
+  };
+
+  const resolveYggSelector = (key: string): string => {
+    const body = key.slice(4).trim();
+    const openParen = body.indexOf('(');
+    const closeParen = body.lastIndexOf(')');
+    if (openParen <= 0 || closeParen <= openParen) {
+      return `((${key}))`;
+    }
+    const head = toAsciiLower(body.slice(0, openParen).trim());
+    const rawArgText = body.slice(openParen + 1, closeParen).trim();
+    const lex = injectedLexicon ?? getDefaultYggdrasilLexicon();
+
+    if (head.startsWith('frame:')) {
+      const axis = toAsciiLower(head.slice(6).trim());
+      const targetRef = resolveArgValue(rawArgText);
+      if (!targetRef) return '[TBD]';
+      const node = recordIfTbdSynset(lex, targetRef, skippedTbdSet);
+      if (!node || node.status === 'tbd') return '[TBD]';
+
+      if (axis === 'causes' || axis === 'cause' || axis === 'entails' || axis === 'entail') {
+        const refs = axis.startsWith('cause') ? node.causes : node.entails;
+        if (!refs || refs.length === 0) return '[TBD]';
+        const resolved: string[] = [];
+        const seen = new Set<string>();
+        for (const r of refs) {
+          const targetNode = recordIfTbdSynset(lex, r, skippedTbdSet);
+          if (!targetNode || targetNode.status === 'tbd') continue;
+          const label = formatFrameLabel(targetNode.lemma);
+          if (label && !seen.has(label)) {
+            seen.add(label);
+            resolved.push(label);
+          }
+        }
+        if (resolved.length === 0) return '[TBD]';
+        return pickOption(key, resolved.sort(compareCodeUnit));
+      }
+
+      if (axis === 'troponymof' || axis === 'manner_parent') {
+        if (!node.troponymOf) return '[TBD]';
+        const parentNode = recordIfTbdSynset(lex, node.troponymOf, skippedTbdSet);
+        if (!parentNode || parentNode.status === 'tbd') return '[TBD]';
+        return formatFrameLabel(parentNode.lemma) || '[TBD]';
+      }
+
+      if (axis === 'troponym' || axis === 'troponyms') {
+        const matches: string[] = [];
+        const seen = new Set<string>();
+        lex.forEachSynset((s) => {
+          if (!s.troponymOf) return;
+          const tClean = toAsciiLower(s.troponymOf.trim());
+          if (tClean !== node.id && tClean !== node.lemma) return;
+          if (s.status === 'tbd') {
+            if (!s.id.endsWith('.part')) skippedTbdSet.add(s.id);
+            return;
+          }
+          const label = formatFrameLabel(s.lemma);
+          if (label && !seen.has(label)) {
+            seen.add(label);
+            matches.push(label);
+          }
+        });
+        if (matches.length === 0) return '[TBD]';
+        return pickOption(key, matches.sort(compareCodeUnit));
+      }
+
+      if (axis === 'preconditions') {
+        if (!node.preconditions || node.preconditions.length === 0) return '[TBD]';
+        const items = node.preconditions.map(formatFrameLabel).filter(Boolean).sort(compareCodeUnit);
+        return items.length > 0 ? pickOption(key, items) : '[TBD]';
+      }
+
+      if (axis === 'effects') {
+        if (!node.effects || node.effects.length === 0) return '[TBD]';
+        const items = node.effects.map(formatFrameLabel).filter(Boolean).sort(compareCodeUnit);
+        return items.length > 0 ? pickOption(key, items) : '[TBD]';
+      }
+
+      if (axis === 'arity') {
+        return node.arity !== undefined ? String(node.arity) : '[TBD]';
+      }
+
+      if (axis === 'size' || axis === 'sizecategory') {
+        return node.sizeCategory ?? '[TBD]';
+      }
+
+      if (axis === 'material') {
+        return node.primaryMaterial ?? '[TBD]';
+      }
+
+      if (CASE_GRAMMAR_ROLES.has(axis)) {
+        const direct = extractCaseGrammarRoleValues(node, axis);
+        if (direct.length > 0) return pickOption(key, direct);
+        if (axis === 'agent' && node.pos === 'VERB') {
+          const derived = collectDerivedMatchesForBragi(lex, { id: node.id, lemma: node.lemma }, 'agent', skippedTbdSet);
+          if (derived.length > 0) return pickOption(key, derived);
+        }
+        return '[TBD]';
+      }
+
+      return '[TBD]';
+    }
+
+    if (head.startsWith('morph:')) {
+      const affixRule = toAsciiLower(head.slice(6).trim());
+      const targetRef = resolveArgValue(rawArgText);
+      if (!affixRule || !targetRef) return '[TBD]';
+      const node = recordIfTbdSynset(lex, targetRef, skippedTbdSet);
+      if (node && node.status === 'tbd') return '[TBD]';
+      const target = node
+        ? { id: node.id, lemma: node.lemma }
+        : { id: toAsciiLower(targetRef), lemma: toAsciiLower(targetRef).replace(/[^a-z0-9_]+/g, '_') };
+      const derived = collectDerivedMatchesForBragi(lex, target, affixRule, skippedTbdSet);
+      return derived.length > 0 ? pickOption(key, derived) : '[TBD]';
+    }
+
+    if (head === 'material') {
+      const targetRef = resolveArgValue(rawArgText);
+      if (!targetRef) return '[TBD]';
+      const node = recordIfTbdSynset(lex, targetRef, skippedTbdSet);
+      if (!node || node.status === 'tbd') return '[TBD]';
+      if (node.primaryMaterial) return node.primaryMaterial;
+      const chain = lex.walkHypernymChain(node.id);
+      for (const anc of chain) {
+        if (anc.status !== 'tbd' && anc.primaryMaterial) return anc.primaryMaterial;
+      }
+      return '[TBD]';
+    }
+
+    if (head === 'size') {
+      const targetRef = resolveArgValue(rawArgText);
+      if (!targetRef) return '[TBD]';
+      const node = recordIfTbdSynset(lex, targetRef, skippedTbdSet);
+      if (!node || node.status === 'tbd') return '[TBD]';
+      return node.sizeCategory ?? '[TBD]';
+    }
+
+    if (head === 'register') {
+      const rawArgs = rawArgText.split(',').map((a) => a.trim()).filter(Boolean);
+      if (rawArgs.length < 2) return '[TBD]';
+      const reg = normalizeLexicalRegister(resolveArgValue(rawArgs[0]));
+      const pos = normalizeLexicalPos(resolveArgValue(rawArgs[1]));
+      const focus = rawArgs[2] ? resolveArgValue(rawArgs[2]) : '';
+      if (!reg || !pos) return '[TBD]';
+      lex.forEachSynset((s) => {
+        if (
+          s.status === 'tbd' &&
+          !s.id.endsWith('.part') &&
+          s.pos === pos &&
+          (s.registerPolarity?.register === reg || s.tags.includes(reg))
+        ) {
+          skippedTbdSet.add(s.id);
+        }
+      });
+      const cands = lex.scoreCandidateWordsForSlot({
+        pos,
+        register: reg,
+        ...(focus ? { focusTerm: focus } : {}),
+        requireFrameMatch: true,
+        limit: 8,
+      });
+      if (cands.length === 0) return '[TBD]';
+      return pickOption(key, cands.map((c) => c.lemma));
+    }
+
+    return `((${key}))`;
+  };
+
   const resolveKey = (key: string): string => {
     const stack = stacks.get(key);
     if (stack && stack.length > 0) {
@@ -235,7 +498,11 @@ export function expandBragiGrammar(
     }
     const raw = Object.prototype.hasOwnProperty.call(grammar, key) ? grammar[key] : undefined;
     if (raw === undefined) {
-      if (key.toLowerCase().startsWith('lex:')) {
+      const lowKey = toAsciiLower(key);
+      if (lowKey.startsWith('ygg:')) {
+        return resolveYggSelector(key);
+      }
+      if (lowKey.startsWith('lex:')) {
         const lex = injectedLexicon ?? getDefaultYggdrasilLexicon();
         const pool = lex.queryLexicalPool(key.slice(4));
         if (pool.length > 0) {
@@ -281,33 +548,52 @@ export function expandBragiGrammar(
         }
       }
 
-      // Symbol expansion: #symbol.mod1.mod2# (preserving #lex:<target>.<rel># pool queries)
+      // Symbol expansion: #symbol.mod1.mod2# (preserving #lex:...# and #ygg:...(...)# selectors)
       if (ch === '#') {
         const closeIdx = template.indexOf('#', i + 1);
         if (closeIdx > i + 1) {
           const expr = template.slice(i + 1, closeIdx);
-          const parts = expr.split('.').map((p) => p.trim()).filter(Boolean);
-          let rawKey = parts[0] ?? '';
-          let mods = parts.slice(1);
-          if (rawKey.toLowerCase().startsWith('lex:score:')) {
+          let rawKey = '';
+          let mods: string[] = [];
+          const lowExpr = toAsciiLower(expr.trim());
+          if (lowExpr.startsWith('ygg:')) {
+            const trimmedExpr = expr.trim();
+            const closeParen = trimmedExpr.lastIndexOf(')');
+            if (closeParen > 0) {
+              rawKey = trimmedExpr.slice(0, closeParen + 1).trim();
+              const tail = trimmedExpr.slice(closeParen + 1);
+              if (tail.startsWith('.')) {
+                mods = tail.slice(1).split('.').map((p) => p.trim()).filter(Boolean);
+              }
+            } else {
+              const parts = trimmedExpr.split('.').map((p) => p.trim()).filter(Boolean);
+              rawKey = parts[0] ?? '';
+              mods = parts.slice(1);
+            }
+          } else {
+            const parts = expr.split('.').map((p) => p.trim()).filter(Boolean);
+            rawKey = parts[0] ?? '';
             mods = parts.slice(1);
-          } else if (rawKey.toLowerCase().startsWith('lex:') && parts.length >= 2) {
-            let consumed = 1;
-            while (consumed < parts.length) {
-              const segLow = parts[consumed].toLowerCase();
-              if (LEX_POOL_RELATIONS.has(segLow)) {
-                rawKey = `${rawKey}.${parts[consumed]}`;
-                consumed += 1;
+            if (toAsciiLower(rawKey).startsWith('lex:score:')) {
+              mods = parts.slice(1);
+            } else if (toAsciiLower(rawKey).startsWith('lex:') && parts.length >= 2) {
+              let consumed = 1;
+              while (consumed < parts.length) {
+                const segLow = toAsciiLower(parts[consumed]);
+                if (LEX_POOL_RELATIONS.has(segLow)) {
+                  rawKey = `${rawKey}.${parts[consumed]}`;
+                  consumed += 1;
+                  break;
+                }
+                if (/^(?:[nvrapcdi]|prn)$/.test(segLow) || /^\d{2}$/.test(segLow)) {
+                  rawKey = `${rawKey}.${parts[consumed]}`;
+                  consumed += 1;
+                  continue;
+                }
                 break;
               }
-              if (/^(?:[nvrapcdi]|prn)$/.test(segLow) || /^\d{2}$/.test(segLow)) {
-                rawKey = `${rawKey}.${parts[consumed]}`;
-                consumed += 1;
-                continue;
-              }
-              break;
+              mods = parts.slice(consumed);
             }
-            mods = parts.slice(consumed);
           }
           if (rawKey) {
             if (!usedSymbols.includes(rawKey)) usedSymbols.push(rawKey);
@@ -339,8 +625,17 @@ export function expandBragiGrammar(
   for (const [k, st] of stacks.entries()) {
     if (st.length > 0 && !FORBIDDEN_BINDING_KEYS.has(k)) finalBindings[k] = st[st.length - 1];
   }
+  const skippedTbdIds = Array.from(skippedTbdSet)
+    .sort(compareCodeUnit)
+    .slice(0, MAX_BRAGI_SKIPPED_TBD_IDS);
 
-  return { text, usedSymbols, drawCount, bindings: finalBindings };
+  return {
+    text,
+    usedSymbols,
+    drawCount,
+    bindings: finalBindings,
+    ...(skippedTbdIds.length > 0 ? { skippedTbdIds } : {}),
+  };
 }
 
 export const DEFAULT_ODIN_BRAGI_GRAMMAR: BragiGrammar = {
@@ -441,9 +736,21 @@ export function buildYggdrasilBragiGrammar(options: {
   focusTerms?: readonly string[];
   extraRules?: BragiGrammar;
   lexicon?: YggdrasilLexicalGraph;
-} = {}): BragiGrammar {
+} = {}): YggdrasilBragiGrammar {
   const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
-  const allSynsets = lexicon.listSynsets().filter((s) => !s.id.endsWith('.part') && s.status !== 'tbd');
+  const allSynsets: ReturnType<YggdrasilLexicalGraph['listSynsets']> = [];
+  const skippedTbdSet = new Set<string>();
+  for (const s of lexicon.listSynsets()) {
+    if (s.id.endsWith('.part')) continue;
+    if (s.status === 'tbd') {
+      skippedTbdSet.add(s.id);
+      continue;
+    }
+    allSynsets.push(s);
+  }
+  const skippedTbdIds = Array.from(skippedTbdSet)
+    .sort(compareCodeUnit)
+    .slice(0, MAX_BRAGI_SKIPPED_TBD_IDS);
   const posBuckets: Record<LexicalPos, string[]> = {
     NOUN: [],
     PRON: [],
@@ -524,7 +831,7 @@ export function buildYggdrasilBragiGrammar(options: {
       grammar[k] = Array.isArray(v) ? [...v] : [String(v)];
     }
   }
-  return grammar;
+  return Object.assign(grammar, { skippedTbdIds });
 }
 
 export interface ScoredSentenceInput {
@@ -536,6 +843,7 @@ export interface ScoredSentenceInput {
   includeInterjection?: boolean;
   includeContrast?: boolean;
   maxClauses?: number;
+  register?: LexicalRegister;
   lexicon?: YggdrasilLexicalGraph;
 }
 
@@ -555,6 +863,7 @@ export interface ScoredSentenceResult {
   posUsed: LexicalPos[];
   slotDecisions: ScoredSlotDecision[];
   affinityEvidence: Array<{ token: string; sig: string; weight: number }>;
+  skippedTbdIds: string[];
 }
 
 export const SCORED_SENTENCE_THRESHOLDS_MILLI = {
@@ -696,6 +1005,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     focusTerm: focusLemma,
     contextTokens,
     polarity: 'affirmative',
+    ...(input.register ? { register: input.register } : {}),
     exclude: ['state_property', 'empty', 'clear'],
     limit: 6,
   });
@@ -801,6 +1111,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       focusTerm: focusLemma,
       contextTokens,
       polarity: 'affirmative',
+      ...(input.register ? { register: input.register } : {}),
       limit: 5,
     });
     const pickedAdv = chooseDeterministicallyFromScored(advCands, seed, 'clause_adv', 'steadily');
@@ -813,6 +1124,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       focusTerm: focusLemma,
       contextTokens,
       polarity: 'affirmative',
+      ...(input.register ? { register: input.register } : {}),
       exclude: ['crouch', 'propel', 'unstack'],
       limit: 6,
     });
@@ -890,6 +1202,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     posUsed: ALL_NINE_LEXICAL_POS.filter((p) => posUsed.has(p)),
     slotDecisions,
     affinityEvidence,
+    skippedTbdIds: lexicon.collectSkippedTbdIds(MAX_BRAGI_SKIPPED_TBD_IDS),
   };
 }
 
@@ -911,6 +1224,7 @@ export interface MultiSentenceSynthesisResult {
   textacyAnalysis?: SagaProseAnalysis;
   scoredSentence?: ScoredSentenceResult;
   grammarSymbolsUsed: string[];
+  skippedTbdIds: string[];
 }
 
 /**
@@ -1042,6 +1356,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
     ...(textacyAnalysis ? { textacyAnalysis } : {}),
     ...(scoredSentence ? { scoredSentence } : {}),
     grammarSymbolsUsed: Array.from(used),
+    skippedTbdIds: grammar.skippedTbdIds,
   };
 }
 
@@ -1076,6 +1391,7 @@ export interface SynthesizedClusterThesisResult {
   tags: string[];
   loreScript: string;
   confidence: number;
+  skippedTbdIds: string[];
 }
 
 /**
@@ -1135,6 +1451,7 @@ export function synthesizeCognitiveThesisFromCluster(
     tags: derived.tags,
     loreScript: updatedLoreScript,
     confidence: cluster.confidence,
+    skippedTbdIds: scoredSentence.skippedTbdIds,
   };
 }
 
