@@ -242,3 +242,160 @@ export function findLowestCommonAncestor(
     isSiblingBranch: true,
   };
 }
+
+/** Hard cap on overlay inheritance walks to bound traversal cost and timing variance (RT-04 / RT-06). */
+export const MAX_OVERLAY_CHAIN_DEPTH = 4;
+
+/**
+ * Pure structural boundary visibility check using fail-closed observer vs required clearance ranks.
+ * Mirrors the Container Envelope rule across lexical overlays and LCA posting caches.
+ */
+export function isContainerBoundaryVisibleToObserver(
+  boundary: CoreNodeBoundary | undefined,
+  observerClearance: FieldVisibility,
+): boolean {
+  const nodeClearance: FieldVisibility = boundary?.clearance ?? 'public';
+  if (observerClearanceRank(observerClearance) < requiredClearanceRank(nodeClearance)) {
+    return false;
+  }
+  if (observerClearance !== 'author-only') {
+    const state = String(boundary?.state ?? 'open').trim().toLowerCase();
+    if (state === 'sealed' || state === 'isolated') {
+      return false;
+    }
+    const epiPerm = boundary?.epistemicPermMilli;
+    if (typeof epiPerm === 'number' && epiPerm <= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface OverlayCacheLayerDescriptor {
+  readonly containerId: string;
+  readonly boundary?: CoreNodeBoundary;
+  readonly digest: string;
+}
+
+export interface OverlayPostingCacheKeyOptions {
+  readonly lcaId: string | null;
+  readonly observerClearance: FieldVisibility;
+  readonly layers: readonly OverlayCacheLayerDescriptor[];
+  readonly maxDepth?: number;
+}
+
+export interface OverlayPostingCacheKeyResult {
+  readonly cacheable: boolean;
+  readonly cacheKey: string | null;
+  readonly authorizedLayerIds: readonly string[];
+  readonly rejectedReason?: 'DISCONNECTED_ROOTS';
+  readonly truncatedByDepthCap: boolean;
+}
+
+function hashOverlayChainDeterministic(parts: readonly string[]): string {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x01000193 | 0;
+  for (let p = 0; p < parts.length; p += 1) {
+    const text = parts[p];
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= (code + p + i) & 0xff;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    h1 ^= 0x1f;
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Builds a clearance- and overlay-chain-scoped cache key for merged posting lists.
+ * Fails closed (`cacheable: false, cacheKey: null`) when `lcaId` is null (disconnected roots)
+ * so unrelated trees can never collide on `(null, rank)`.
+ */
+export function buildOverlayPostingCacheKey(
+  options: OverlayPostingCacheKeyOptions,
+): OverlayPostingCacheKeyResult {
+  const depthCap = Math.min(
+    MAX_OVERLAY_CHAIN_DEPTH,
+    Math.max(1, Math.trunc(options.maxDepth ?? MAX_OVERLAY_CHAIN_DEPTH)),
+  );
+  const truncatedByDepthCap = options.layers.length > depthCap;
+  const walkLen = Math.min(options.layers.length, depthCap);
+  const authorizedLayerIds: string[] = [];
+  const authorizedEntries: string[] = [];
+  for (let i = 0; i < walkLen; i += 1) {
+    const layer = options.layers[i];
+    if (!layer || !isContainerBoundaryVisibleToObserver(layer.boundary, options.observerClearance)) {
+      continue;
+    }
+    authorizedLayerIds.push(layer.containerId);
+    authorizedEntries.push(`${layer.containerId}:${layer.digest}`);
+  }
+  const cleanLca = typeof options.lcaId === 'string' ? options.lcaId.trim() : '';
+  if (!cleanLca) {
+    return {
+      cacheable: false,
+      cacheKey: null,
+      authorizedLayerIds,
+      rejectedReason: 'DISCONNECTED_ROOTS',
+      truncatedByDepthCap,
+    };
+  }
+  const rank = observerClearanceRank(options.observerClearance);
+  const overlayChainDigest = hashOverlayChainDeterministic(authorizedEntries);
+  return {
+    cacheable: true,
+    cacheKey: `lca:${cleanLca}|rank:${rank}|chain:${overlayChainDigest}`,
+    authorizedLayerIds,
+    truncatedByDepthCap,
+  };
+}
+
+/**
+ * Bounded FIFO posting-list cache keyed strictly by `(lcaId, observerClearanceRank, overlayChainDigest)`.
+ * Refuses to read or write entries when `lcaId === null` (disconnected roots).
+ */
+export class ScopedOverlayPostingCache<T> {
+  private readonly entries = new Map<string, T>();
+  public readonly maxEntries: number;
+
+  constructor(maxEntries = 128) {
+    this.maxEntries = Math.max(1, Math.trunc(maxEntries));
+  }
+
+  public get size(): number {
+    return this.entries.size;
+  }
+
+  public get(params: OverlayPostingCacheKeyOptions): T | undefined {
+    const keyRes = buildOverlayPostingCacheKey(params);
+    if (!keyRes.cacheable || !keyRes.cacheKey) {
+      return undefined;
+    }
+    return this.entries.get(keyRes.cacheKey);
+  }
+
+  public set(params: OverlayPostingCacheKeyOptions, value: T): boolean {
+    const keyRes = buildOverlayPostingCacheKey(params);
+    if (!keyRes.cacheable || !keyRes.cacheKey) {
+      return false;
+    }
+    if (this.entries.has(keyRes.cacheKey)) {
+      this.entries.delete(keyRes.cacheKey);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(keyRes.cacheKey, value);
+    return true;
+  }
+
+  public clear(): void {
+    this.entries.clear();
+  }
+}

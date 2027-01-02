@@ -18,6 +18,7 @@ import {
   parseFinalAnswerList,
   parseGraphWalkQuery,
   parseLoreScriptQueryDirective,
+  quantizeUnitScoreToMilliInt,
   resolveRegisterExpression,
   scoreSetF1,
   type ColibriGuardrailDecision,
@@ -2884,7 +2885,7 @@ export async function learnUnknownConceptLoop(
       lexicalConceptMode: true,
     });
   const explicitSig =
-    termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
+    termSigCls && quantizeUnitScoreToMilliInt(termSigCls.confidence) >= 720 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
       ? termSigCls.sig
       : undefined;
 
@@ -3349,7 +3350,7 @@ export async function learnCompoundConceptLoop(
       lexicalConceptMode: true,
     });
     const parentSig =
-      parentCls.confidence >= 0.72 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
+      quantizeUnitScoreToMilliInt(parentCls.confidence) >= 720 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
         ? parentCls.sig
         : undefined;
     const parentCommit = lexicon.commitLexicalProposal({
@@ -3380,7 +3381,7 @@ export async function learnCompoundConceptLoop(
       lexicalConceptMode: true,
     });
   const explicitSig =
-    termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
+    termSigCls && quantizeUnitScoreToMilliInt(termSigCls.confidence) >= 720 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
       ? termSigCls.sig
       : undefined;
 
