@@ -4,10 +4,17 @@
 
 import {
   LexicalOverlayView,
+  appendDerivationStep,
   compareCodeUnit,
   getDefaultYggdrasilLexicon,
+  sanitizeCreditKey,
   toAsciiLower,
+  walkBlameChain,
+  type BlameWalkOutcome,
   type CoreCardRecord,
+  type CoreNodeBoundary,
+  type DerivationStep,
+  type FieldVisibility,
   type LexicalPos,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
@@ -85,6 +92,20 @@ export function runAdvisoryBragiSagaRoundTrip(input: {
   };
 }
 
+export type CodeDomainMismatchClass =
+  | 'NORMALIZATION_ASYMMETRY'
+  | 'STALE_FIELD_ASSERTION'
+  | 'CONTRACT_ARITY_SKEW'
+  | 'ORPHAN_FRAME_EFFECT'
+  | 'UNCHECKED_OPAQUE_ASSERTION';
+
+export interface CodeDomainAdvisoryMismatch {
+  readonly code: CodeDomainMismatchClass;
+  readonly target: string;
+  readonly detail: string;
+  readonly blame?: BlameWalkOutcome;
+}
+
 export interface AdvisoryCodeCardContractResult {
   readonly mode: 'read-only-advisory';
   readonly ok: boolean;
@@ -95,19 +116,70 @@ export interface AdvisoryCodeCardContractResult {
   readonly symbolKind: string;
   readonly missingMembers: readonly string[];
   readonly missingCalls: readonly string[];
+  readonly mismatches: readonly CodeDomainAdvisoryMismatch[];
+  readonly blameOutcomes: readonly BlameWalkOutcome[];
+}
+
+const SLIM_MOVED_FIELD_TOKENS = new Set([
+  'Members:',
+  'Calls:',
+  'members_preview',
+  'calls_preview',
+  'const_table_summary',
+]);
+
+function isOpaqueRegexPattern(pattern: string): boolean {
+  const s = String(pattern ?? '').trim();
+  if (!s) return false;
+  return /\(\?[=!<]|\\[1-9]|(?<!\\)\([^)]*\|[^)]*\)|(?<!\\)\[[^\]]+\]|(?<!\\)[+*?]\{?|[{}]/.test(s);
+}
+
+function parseArityFromCardFields(fields: Readonly<Record<string, unknown>>): number | null {
+  if (typeof fields.arity === 'number' && Number.isFinite(fields.arity)) {
+    return Math.max(0, Math.trunc(fields.arity));
+  }
+  if (typeof fields.signature === 'string') {
+    const open = fields.signature.indexOf('(');
+    const close = fields.signature.indexOf(')', open + 1);
+    if (open >= 0 && close > open) {
+      const inner = fields.signature.slice(open + 1, close).trim();
+      if (!inner) return 0;
+      return inner.split(',').filter((p) => p.trim().length > 0).length;
+    }
+  }
+  return null;
 }
 
 /**
  * Checks a slim code (`TEC`) card strictly against typed envelope fields
  * (`fields.members_preview`, `fields.calls_preview`, `fields.symbol_name`, `fields.symbol_kind`)
- * without ever matching raw `card.content` or applying automatic scars (RT-18).
+ * and emits typed Wave W3 Code-Domain advisory mismatches routed through `walkBlameChain`
+ * without ever matching raw `card.content` or applying automatic scars (RT-18 / W3).
  */
 export function runAdvisoryCodeCardContractCheck(input: {
   readonly card: CoreCardRecord;
   readonly expectedMembers?: readonly string[];
   readonly expectedCalls?: readonly string[];
+  readonly expectedArity?: number;
+  readonly expectedEffects?: readonly string[];
+  readonly siblingNormalizations?: ReadonlyArray<{
+    readonly branchId: string;
+    readonly normalizedValue: string;
+    readonly containerId?: string;
+    readonly boundary?: CoreNodeBoundary;
+  }>;
+  readonly consumerFieldAssertions?: ReadonlyArray<{
+    readonly assertionSource: string;
+    readonly targetField?: string;
+    readonly regexPattern?: string;
+    readonly containerId?: string;
+    readonly boundary?: CoreNodeBoundary;
+  }>;
+  readonly derivationTrace?: readonly DerivationStep[];
+  readonly observerClearance?: FieldVisibility;
 }): AdvisoryCodeCardContractResult {
   const fields = input.card.fields ?? {};
+  const observerClearance: FieldVisibility = input.observerClearance ?? 'public';
   const symbolName = typeof fields.symbol_name === 'string' ? fields.symbol_name : '';
   const symbolKind = typeof fields.symbol_kind === 'string' ? fields.symbol_kind : '';
   const membersPreview = typeof fields.members_preview === 'string' ? fields.members_preview : '';
@@ -128,9 +200,149 @@ export function runAdvisoryCodeCardContractCheck(input: {
     }
   }
 
+  const mismatches: CodeDomainAdvisoryMismatch[] = [];
+  const blameOutcomes: BlameWalkOutcome[] = [];
+
+  const runBlameOnTrace = (
+    trace: readonly DerivationStep[],
+    failingStepId: number,
+  ): BlameWalkOutcome => {
+    const out = walkBlameChain(trace, failingStepId, { observerClearance });
+    blameOutcomes.push(out);
+    return out;
+  };
+
+  // 1. NORMALIZATION_ASYMMETRY
+  if (Array.isArray(input.siblingNormalizations) && input.siblingNormalizations.length >= 2) {
+    const distinct = new Set(input.siblingNormalizations.map((s) => String(s.normalizedValue ?? '')));
+    if (distinct.size >= 2) {
+      let blame: BlameWalkOutcome | undefined;
+      if (input.derivationTrace && input.derivationTrace.length > 0) {
+        const lastStep = input.derivationTrace[input.derivationTrace.length - 1];
+        blame = runBlameOnTrace(input.derivationTrace, lastStep.stepId);
+      } else {
+        const trace: DerivationStep[] = [];
+        appendDerivationStep(trace, {
+          stepId: 0,
+          parentStep: null,
+          kind: 'root',
+          nodeId: sanitizeCreditKey(symbolName || input.card.nuid || 'code:root'),
+          containerId: sanitizeCreditKey(input.card.parentContainerId ?? 'code:root'),
+          contractSatisfied: true,
+        });
+        const baseline = String(input.siblingNormalizations[0].normalizedValue ?? '');
+        let failingId = 0;
+        for (let i = 0; i < input.siblingNormalizations.length; i += 1) {
+          const sib = input.siblingNormalizations[i];
+          const stepId = i + 1;
+          const matches = String(sib.normalizedValue ?? '') === baseline;
+          appendDerivationStep(trace, {
+            stepId,
+            parentStep: 0,
+            kind: 'leaf',
+            nodeId: sanitizeCreditKey(sib.branchId || `branch:${i}`),
+            containerId: sanitizeCreditKey(sib.containerId ?? input.card.parentContainerId ?? 'code:branch'),
+            ...(sib.boundary ? { boundary: sib.boundary } : {}),
+            contractSatisfied: matches,
+          });
+          if (!matches && failingId === 0) failingId = stepId;
+        }
+        if (failingId > 0) {
+          blame = runBlameOnTrace(trace, failingId);
+        }
+      }
+      mismatches.push({
+        code: 'NORMALIZATION_ASYMMETRY',
+        target: symbolName || input.card.title,
+        detail: `Divergent sibling normalizations across ${input.siblingNormalizations.length} branch(es)`,
+        ...(blame ? { blame } : {}),
+      });
+    }
+  }
+
+  // 2. CONTRACT_ARITY_SKEW
+  if (typeof input.expectedArity === 'number' && Number.isFinite(input.expectedArity)) {
+    const actualArity = parseArityFromCardFields(fields);
+    if (actualArity !== null && actualArity !== Math.trunc(input.expectedArity)) {
+      mismatches.push({
+        code: 'CONTRACT_ARITY_SKEW',
+        target: symbolName || input.card.title,
+        detail: `expectedArity=${Math.trunc(input.expectedArity)} actualArity=${actualArity}`,
+      });
+    }
+  }
+
+  // 3. ORPHAN_FRAME_EFFECT
+  if (Array.isArray(input.expectedEffects) && input.expectedEffects.length > 0) {
+    const cardEffects = new Set<string>();
+    const rawEff = fields.effects;
+    if (Array.isArray(rawEff)) {
+      for (const e of rawEff) cardEffects.add(toAsciiLower(String(e ?? '').trim()));
+    } else if (typeof rawEff === 'string') {
+      for (const e of rawEff.split(',')) {
+        const clean = toAsciiLower(e.trim());
+        if (clean) cardEffects.add(clean);
+      }
+    }
+    const callsLow = toAsciiLower(callsPreview);
+    for (const eff of input.expectedEffects) {
+      const clean = toAsciiLower(String(eff ?? '').trim());
+      if (!clean) continue;
+      if (!cardEffects.has(clean) && !callsLow.includes(clean)) {
+        mismatches.push({
+          code: 'ORPHAN_FRAME_EFFECT',
+          target: clean,
+          detail: `Effect "${clean}" missing from card fields.effects and calls_preview`,
+        });
+      }
+    }
+  }
+
+  // 4. STALE_FIELD_ASSERTION & 5. UNCHECKED_OPAQUE_ASSERTION
+  for (const assertion of input.consumerFieldAssertions ?? []) {
+    if (!assertion) continue;
+    const src = String(assertion.assertionSource ?? '').trim();
+    const targetField = String(assertion.targetField ?? '').trim();
+    if (assertion.regexPattern && isOpaqueRegexPattern(assertion.regexPattern)) {
+      mismatches.push({
+        code: 'UNCHECKED_OPAQUE_ASSERTION',
+        target: src || 'assertion',
+        detail: 'Regex pattern exceeds structured field-accessor bounds',
+      });
+      continue;
+    }
+    const targetsMovedContent =
+      (targetField === 'content' || /\bcontent\b/.test(src)) &&
+      Array.from(SLIM_MOVED_FIELD_TOKENS).some((tok) => src.includes(tok));
+    const missingTypedField =
+      targetField !== '' &&
+      targetField !== 'content' &&
+      !(Object.prototype.hasOwnProperty.call(fields, targetField) && fields[targetField] !== undefined && fields[targetField] !== '');
+    if (targetsMovedContent || missingTypedField) {
+      const blame = input.derivationTrace && input.derivationTrace.length > 0
+        ? runBlameOnTrace(input.derivationTrace, input.derivationTrace[input.derivationTrace.length - 1].stepId)
+        : undefined;
+      mismatches.push({
+        code: 'STALE_FIELD_ASSERTION',
+        target: targetField || src || 'field',
+        detail: targetsMovedContent
+          ? `Assertion targets moved slim-card field via raw content (${src})`
+          : `Typed field "${targetField}" absent or empty on card envelope`,
+        ...(blame ? { blame } : {}),
+      });
+    }
+  }
+
+  mismatches.sort(
+    (a, b) =>
+      compareCodeUnit(a.code, b.code) ||
+      compareCodeUnit(a.target, b.target) ||
+      compareCodeUnit(a.detail, b.detail),
+  );
+
   return {
     mode: ADVISORY_MODE_DEFAULT,
-    ok: missingMembers.length === 0 && missingCalls.length === 0,
+    ok: missingMembers.length === 0 && missingCalls.length === 0 && mismatches.length === 0,
     scarsApplied: 0,
     demotionsApplied: 0,
     checkedFields: ['members_preview', 'calls_preview'],
@@ -138,6 +350,8 @@ export function runAdvisoryCodeCardContractCheck(input: {
     symbolKind,
     missingMembers,
     missingCalls,
+    mismatches,
+    blameOutcomes,
   };
 }
 

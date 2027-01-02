@@ -11,6 +11,7 @@ import {
   compareCodeUnit,
   computeCallBridgeRollup,
   defaultPermsForBoundaryState,
+  isContainerBoundaryVisibleToObserver,
   projectCallBridgeRollupForRole,
   type CallBridgeNodeInput,
   type CallBridgeRollupResult,
@@ -18,11 +19,14 @@ import {
   type CoreLinkRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
+  type FieldVisibility,
   type LeafCallEdgeInput,
+  type LexicalOverlayLayer,
   type NottCartridgeEscalationReason,
   type NottCartridgeRebuildMode,
   type ObserverRole,
   type SubsystemPortManifest,
+  type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import {
   CartridgeConsole,
@@ -49,7 +53,9 @@ import {
   VOR_INDEXER_VERSION,
   discoverVorSourceFiles,
   indexRepositoryWithVor,
+  projectCodeDialectFrameOverlay,
   qualifyStaticSymbolName,
+  type CodeDialectFrameOverlayResult,
 } from './vorIndexer.js';
 
 export const SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME = 'cartridge-catalog.json';
@@ -9779,4 +9785,44 @@ export class SubsystemCartridgeShelf {
     this.readerLruOrder.length = 0;
     this.console.closeAll();
   }
+}
+
+/**
+ * Thin read-only adapter projecting a `CartridgeBoxContainerNode`'s child cards into a
+ * clearance-scoped `LexicalOverlayView` obeying vault > shelf > cartridge > box > card scoping.
+ */
+export function projectCartridgeBoxCodeDialectOverlay(options: {
+  readonly box: CartridgeBoxContainerNode;
+  readonly cardsByNuid: ReadonlyMap<string, CoreCardRecord>;
+  readonly baseLexicon: YggdrasilLexicalGraph;
+  readonly observerClearance?: FieldVisibility;
+  readonly maxSymbols?: number;
+  readonly parentLayers?: readonly LexicalOverlayLayer[];
+}): CodeDialectFrameOverlayResult {
+  const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+  if (!isContainerBoundaryVisibleToObserver(options.box.boundary, observerClearance)) {
+    return projectCodeDialectFrameOverlay({
+      baseLexicon: options.baseLexicon,
+      containerId: options.box.id,
+      boundary: options.box.boundary,
+      observerClearance,
+      parentLayers: options.parentLayers,
+      cards: [],
+      maxSymbols: options.maxSymbols,
+    });
+  }
+  const boxCards: CoreCardRecord[] = [];
+  for (const nuid of options.box.childCardNuids) {
+    const card = options.cardsByNuid.get(nuid);
+    if (card) boxCards.push(card);
+  }
+  return projectCodeDialectFrameOverlay({
+    baseLexicon: options.baseLexicon,
+    containerId: options.box.id,
+    boundary: options.box.boundary,
+    observerClearance,
+    parentLayers: options.parentLayers,
+    cards: boxCards,
+    maxSymbols: options.maxSymbols,
+  });
 }
