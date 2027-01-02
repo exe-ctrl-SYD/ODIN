@@ -53,6 +53,8 @@ const GO_KEYWORDS = new Set([
 
 const PY_MAX_MULTILINE_IMPORT_LINES = 24;
 const PY_MAX_MULTILINE_IMPORT_CHARS = 4096;
+const PY_MAX_SUBMODULE_PROBES = 32;
+const PY_MAX_ANCESTOR_ROOT_DEPTH = 8;
 
 function normalizeRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -220,6 +222,7 @@ function matchPythonModuleCandidates(
   fileNuidByPath: ReadonlyMap<string, string>,
 ): string | null {
   const norm = normalizeRelPath(relBase);
+  if (!norm || norm === '.') return null;
   const candidates = [
     `${norm}.py`,
     `${norm}/__init__.py`,
@@ -228,6 +231,42 @@ function matchPythonModuleCandidates(
     if (fileNuidByPath.has(c)) return c;
   }
   return null;
+}
+
+function resolvePythonSubmodules(
+  baseDir: string,
+  importedNames: readonly string[] | undefined,
+  fileNuidByPath: ReadonlyMap<string, string>,
+): string[] {
+  if (!importedNames || importedNames.length === 0) return [];
+  const uniqueNames = Array.from(new Set(importedNames)).sort(compareCodeUnit).slice(0, PY_MAX_SUBMODULE_PROBES);
+  const base = normalizeRelPath(baseDir);
+  const hitSet = new Set<string>();
+  for (const name of uniqueNames) {
+    if (!name || name.includes('/') || name.includes('\\')) continue;
+    const subBase = !base || base === '.' ? name : `${base}/${name}`;
+    const hit = matchPythonModuleCandidates(subBase, fileNuidByPath);
+    if (hit) hitSet.add(hit);
+  }
+  return Array.from(hitSet).sort(compareCodeUnit);
+}
+
+function tryResolvePythonBase(
+  baseDir: string,
+  importedNames: readonly string[] | undefined,
+  fileNuidByPath: ReadonlyMap<string, string>,
+): string | readonly string[] | null {
+  const subHits = resolvePythonSubmodules(baseDir, importedNames, fileNuidByPath);
+  const direct = matchPythonModuleCandidates(baseDir, fileNuidByPath);
+  if (subHits.length > 0) {
+    if (direct && importedNames && importedNames.length > subHits.length) {
+      const merged = new Set<string>(subHits);
+      merged.add(direct);
+      return Array.from(merged).sort(compareCodeUnit);
+    }
+    return subHits.length === 1 ? subHits[0] : subHits;
+  }
+  return direct;
 }
 
 function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
@@ -546,13 +585,17 @@ export const pythonExtractor: VorLanguageExtractor = {
     fromRelPath: string,
     specifier: string,
     fileNuidByPath: ReadonlyMap<string, string>,
-  ): string | null {
+    _ctx: VorRepoContext,
+    importedNames?: readonly string[],
+  ): string | readonly string[] | null {
     if (!specifier) return null;
+    const normFrom = normalizeRelPath(fromRelPath);
+    const fromDir = path.posix.dirname(normFrom);
     if (specifier.startsWith('.')) {
       let dots = 0;
       while (dots < specifier.length && specifier.charCodeAt(dots) === 46) dots += 1;
       const tail = specifier.slice(dots).replace(/\./g, '/');
-      let dir = path.posix.dirname(fromRelPath);
+      let dir = fromDir;
       for (let i = 1; i < dots; i += 1) {
         const parent = path.posix.dirname(dir);
         dir = parent === dir ? '.' : parent;
@@ -560,13 +603,41 @@ export const pythonExtractor: VorLanguageExtractor = {
       const joined = tail
         ? normalizeRelPath(path.posix.normalize(path.posix.join(dir, tail)))
         : normalizeRelPath(dir);
-      return matchPythonModuleCandidates(joined, fileNuidByPath);
+      return tryResolvePythonBase(joined, importedNames, fileNuidByPath);
     }
     const asPath = specifier.replace(/\./g, '/');
-    const direct = matchPythonModuleCandidates(asPath, fileNuidByPath);
+    const direct = tryResolvePythonBase(asPath, importedNames, fileNuidByPath);
     if (direct) return direct;
-    const fromSrc = matchPythonModuleCandidates(`src/${asPath}`, fileNuidByPath);
-    return fromSrc;
+    const fromSrc = tryResolvePythonBase(`src/${asPath}`, importedNames, fileNuidByPath);
+    if (fromSrc) return fromSrc;
+    if (fromDir && fromDir !== '.') {
+      const sibling = tryResolvePythonBase(`${fromDir}/${asPath}`, importedNames, fileNuidByPath);
+      if (sibling) return sibling;
+      let curDir = fromDir;
+      const hasDot = specifier.includes('.');
+      for (let d = 0; d < PY_MAX_ANCESTOR_ROOT_DEPTH; d += 1) {
+        const parent = path.posix.dirname(curDir);
+        if (!parent || parent === '.' || parent === curDir) break;
+        curDir = parent;
+        const candBase = `${curDir}/${asPath}`;
+        if (hasDot) {
+          const hit = tryResolvePythonBase(candBase, importedNames, fileNuidByPath);
+          if (hit) return hit;
+        } else if (importedNames && importedNames.length > 0) {
+          const subHits = resolvePythonSubmodules(candBase, importedNames, fileNuidByPath);
+          if (subHits.length > 0) {
+            const directInit = matchPythonModuleCandidates(candBase, fileNuidByPath);
+            if (directInit && importedNames.length > subHits.length) {
+              const merged = new Set<string>(subHits);
+              merged.add(directInit);
+              return Array.from(merged).sort(compareCodeUnit);
+            }
+            return subHits.length === 1 ? subHits[0] : subHits;
+          }
+        }
+      }
+    }
+    return null;
   },
 };
 
