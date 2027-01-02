@@ -34,7 +34,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
-  readonly membersPreview?: string; readonly bases?: readonly string[]; readonly isStatic?: boolean; readonly visibility?: 'public' | 'static'; readonly qualifiedName?: string; readonly isOpsTable?: boolean; readonly configGuards?: readonly string[]; readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>; readonly opsCalls?: readonly string[];
+  readonly membersPreview?: string; readonly bases?: readonly string[]; readonly isStatic?: boolean; readonly visibility?: 'public' | 'static'; readonly qualifiedName?: string; readonly isOpsTable?: boolean; readonly configGuards?: readonly string[]; readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>; readonly opsCalls?: readonly string[]; readonly testAssertionsSummary?: string;
 }
 
 export interface AstImportRecord {
@@ -110,8 +110,244 @@ const IFACE_DECL_RE = /^\s*(export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/
 const TYPE_DECL_RE = /^\s*(export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|<)/;
 const ENUM_DECL_RE = /^\s*(export\s+)?(const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
 const CONST_DECL_RE = /^\s*(export\s+)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/;
-const TEST_DECL_RE = /^\s*(?:test|it)\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/;
+const TEST_DECL_RE = /^\s*(?:await\s+)?(?:test|it)(?:\.(?:only|skip|todo|concurrent))?\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/;
+const DESCRIBE_DECL_RE = /^\s*(?:await\s+)?(?:describe|suite)(?:\.(?:only|skip|concurrent))?\s*\(\s*(['"`])/;
+const TEST_ASSERT_METHOD_RE = /\bassert\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+const TEST_FIELD_ACCESS_RE = /\b(?:fields|stats)\.([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+const TEST_UPPER_CODE_RE = /['"`]([A-Z][A-Z0-9_]{3,32})['"`]/g;
 const CALL_TOKEN_RE = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+
+export interface CallsPreviewResult {
+  readonly preview: string;
+  readonly totalCount: number;
+  readonly truncated: boolean;
+}
+
+/**
+ * Formats a bounded comma-separated call preview strictly on identifier boundaries
+ * (never slicing mid-identifier) and returns accurate truncation metadata.
+ */
+export function formatCallsPreview(
+  calls: readonly string[],
+  maxItems = 6,
+  maxChars = 120,
+): CallsPreviewResult {
+  const totalCount = calls.length;
+  if (totalCount === 0) {
+    return { preview: '', totalCount: 0, truncated: false };
+  }
+  const itemLimit = Math.max(0, Math.min(totalCount, Math.trunc(maxItems)));
+  const charLimit = Math.max(0, Math.trunc(maxChars));
+  let preview = '';
+  let emittedItems = 0;
+  for (let i = 0; i < itemLimit; i += 1) {
+    const item = String(calls[i] ?? '').trim();
+    if (!item) continue;
+    const candidateLen = preview.length === 0 ? item.length : preview.length + 2 + item.length;
+    if (candidateLen > charLimit) {
+      break;
+    }
+    preview = preview.length === 0 ? item : `${preview}, ${item}`;
+    emittedItems += 1;
+  }
+  return {
+    preview,
+    totalCount,
+    truncated: emittedItems < totalCount,
+  };
+}
+
+const TEST_ASSERTIONS_MAX_ITEMS = 12;
+const TEST_ASSERTIONS_MAX_CHARS = 160;
+
+function collectTestAssertionTokens(line: string, out: Set<string>): void {
+  if (out.size >= 32) return;
+  TEST_ASSERT_METHOD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TEST_ASSERT_METHOD_RE.exec(line)) !== null) {
+    if (out.size >= 32) return;
+    out.add(`assert.${m[1]}`);
+  }
+  TEST_FIELD_ACCESS_RE.lastIndex = 0;
+  while ((m = TEST_FIELD_ACCESS_RE.exec(line)) !== null) {
+    if (out.size >= 32) return;
+    out.add(m[0]);
+  }
+  TEST_UPPER_CODE_RE.lastIndex = 0;
+  while ((m = TEST_UPPER_CODE_RE.exec(line)) !== null) {
+    if (out.size >= 32) return;
+    out.add(m[1]);
+  }
+}
+
+function formatTestAssertionsSummary(tokens: ReadonlySet<string> | undefined): string | undefined {
+  if (!tokens || tokens.size === 0) return undefined;
+  const sorted = Array.from(tokens).sort(compareCodeUnit);
+  let out = '';
+  let emitted = 0;
+  for (let i = 0; i < sorted.length && emitted < TEST_ASSERTIONS_MAX_ITEMS; i += 1) {
+    const tok = sorted[i];
+    const nextLen = out.length === 0 ? tok.length : out.length + 2 + tok.length;
+    if (nextLen > TEST_ASSERTIONS_MAX_CHARS) break;
+    out = out.length === 0 ? tok : `${out}, ${tok}`;
+    emitted += 1;
+  }
+  return out || undefined;
+}
+
+interface JsScanState {
+  inBlockComment: boolean;
+  inTemplate: boolean;
+  templateExprDepths: number[];
+}
+
+function updateJsDelimiterDeltas(
+  line: string,
+  state: JsScanState,
+): { braceDelta: number; bracketDelta: number } {
+  let braceDelta = 0;
+  let bracketDelta = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  let inBlock = state.inBlockComment;
+  let inTemplate = state.inTemplate;
+  const tplDepths = state.templateExprDepths;
+  let lastSigChar = '';
+  let lastWord = '';
+  let curWord = '';
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '`') {
+        inTemplate = false;
+        lastSigChar = '`';
+        lastWord = '';
+        curWord = '';
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        tplDepths.push(0);
+        inTemplate = false;
+        lastSigChar = '{';
+        lastWord = '';
+        curWord = '';
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === "'") {
+        inSingle = false;
+        lastSigChar = "'";
+        lastWord = '';
+        curWord = '';
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') {
+        inDouble = false;
+        lastSigChar = '"';
+        lastWord = '';
+        curWord = '';
+      }
+      continue;
+    }
+    if (inRegex) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '[') { inRegexClass = true; continue; }
+      if (ch === ']') { inRegexClass = false; continue; }
+      if (ch === '/' && !inRegexClass) {
+        inRegex = false;
+        lastSigChar = '/';
+        lastWord = '';
+        curWord = '';
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') {
+      inBlock = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inTemplate = true; continue; }
+    if (ch === '/') {
+      if (curWord) {
+        lastWord = curWord;
+        curWord = '';
+      }
+      const canStartRegex =
+        lastSigChar === '' ||
+        (lastWord !== '' && REGEX_PREV_KEYWORDS.has(lastWord)) ||
+        (lastWord === '' && REGEX_PREV_CHARS.includes(lastSigChar));
+      if (canStartRegex) {
+        inRegex = true;
+        inRegexClass = false;
+        continue;
+      }
+      lastSigChar = '/';
+      lastWord = '';
+      continue;
+    }
+    if (ch === '{') {
+      if (tplDepths.length > 0) {
+        tplDepths[tplDepths.length - 1] += 1;
+      } else {
+        braceDelta += 1;
+      }
+    } else if (ch === '}') {
+      if (tplDepths.length > 0) {
+        const topIdx = tplDepths.length - 1;
+        if (tplDepths[topIdx] > 0) {
+          tplDepths[topIdx] -= 1;
+        } else {
+          tplDepths.pop();
+          inTemplate = true;
+        }
+      } else {
+        braceDelta -= 1;
+      }
+    } else if (ch === '[') {
+      if (tplDepths.length === 0) bracketDelta += 1;
+    } else if (ch === ']') {
+      if (tplDepths.length === 0) bracketDelta -= 1;
+    }
+
+    if (isIdentWordChar(ch)) {
+      curWord += ch;
+      lastSigChar = ch;
+    } else if (ch === ' ' || ch === '\t' || ch === '\r') {
+      if (curWord) {
+        lastWord = curWord;
+        curWord = '';
+      }
+    } else {
+      curWord = '';
+      lastWord = '';
+      lastSigChar = ch;
+    }
+  }
+  state.inBlockComment = inBlock;
+  state.inTemplate = inTemplate;
+  return { braceDelta, bracketDelta };
+}
 
 const JS_KEYWORDS = new Set([
   'if', 'for', 'while', 'switch', 'catch', 'return', 'new', 'function',
@@ -985,7 +1221,8 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
   const symbols: AstSymbolRecord[] = [];
   const localExportSet = new Set<string>();
   const dynamicReasonSet = new Set<string>();
-  const state = { inBlockComment: false };
+  const state: JsScanState = { inBlockComment: false, inTemplate: false, templateExprDepths: [] };
+  const describeEntryDepths: number[] = [];
 
   let depth = 0;
   let bracketDepth = 0;
@@ -1009,6 +1246,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     tableEntries: string[];
     memberEntries: string[];
     subAnchorsCount: number;
+    testAssertions?: Set<string>;
   }[] = [];
 
   const splitSemicolonStatements = (text: string): string[] => {
@@ -1097,6 +1335,8 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
         : undefined;
     const membersPreview =
       top.memberEntries.length > 0 ? top.memberEntries.join(', ').slice(0, 240) : undefined;
+    const testAssertionsSummary =
+      top.kind === 'test' ? formatTestAssertionsSummary(top.testAssertions) : undefined;
     symbols.push({
       name: top.name,
       kind: top.kind,
@@ -1109,6 +1349,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
       ...(top.signature ? { signature: top.signature } : {}),
       ...(constTableSummary ? { constTableSummary } : {}),
       ...(membersPreview ? { membersPreview } : {}),
+      ...(testAssertionsSummary ? { testAssertionsSummary } : {}),
     });
   };
 
@@ -1122,6 +1363,11 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     const trimmed = line.trim();
     const depthBefore = depth;
     const bracketBefore = bracketDepth;
+    const lineStartInBlockComment = state.inBlockComment;
+    const lineStartInTemplate = state.inTemplate;
+    const inDescribeTopLevel =
+      describeEntryDepths.length > 0 &&
+      depthBefore === describeEntryDepths[describeEntryDepths.length - 1] + 1;
 
     // Capture file-level @intent: header comment
     if (!intentSummary && lineNo <= 20) {
@@ -1132,7 +1378,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     }
 
     // Track preceding JSDoc / header comments cleanly
-    if (depthBefore === 0 && !pendingStatement) {
+    if (!lineStartInTemplate && depthBefore === 0 && !pendingStatement) {
       if (inJsDoc) {
         const endIdx = trimmed.indexOf('*/');
         if (endIdx >= 0) {
@@ -1177,7 +1423,31 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
       if (done) {
         flushPendingStatement();
       }
-    } else if (!state.inBlockComment && depthBefore === 0 && trimmed && !inJsDoc) {
+    } else if (!lineStartInBlockComment && !lineStartInTemplate && inDescribeTopLevel && trimmed && !inJsDoc) {
+      const tsmDesc = TEST_DECL_RE.exec(line);
+      if (tsmDesc) {
+        const docSummary = pendingDocLines.length > 0 ? clipDocSummary(pendingDocLines.join(' ')) : undefined;
+        pendingDocLines = [];
+        active.push({
+          name: tsmDesc[2].slice(0, 64),
+          kind: 'test',
+          exported: false,
+          startLine: lineNo,
+          entryDepth: depthBefore,
+          entryBracketDepth: bracketBefore,
+          tracksBracket: false,
+          calls: new Set(),
+          docSummary,
+          signature: clipDocSummary(trimmed, 240),
+          tableEntries: [],
+          memberEntries: [],
+          subAnchorsCount: 0,
+          testAssertions: new Set(),
+        });
+      } else if (DESCRIBE_DECL_RE.test(line)) {
+        describeEntryDepths.push(depthBefore);
+      }
+    } else if (!lineStartInBlockComment && !lineStartInTemplate && depthBefore === 0 && trimmed && !inJsDoc) {
       const matchedImportOrReexport = emitStatementImports(line, lineNo, false, false);
       if (matchedImportOrReexport) {
         pendingDocLines = [];
@@ -1349,15 +1619,20 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
             tableEntries: [],
             memberEntries: [],
             subAnchorsCount: 0,
+            testAssertions: new Set(),
           });
+        } else if (DESCRIBE_DECL_RE.test(line)) {
+          describeEntryDepths.push(depthBefore);
         }
       }
     }
 
-    if (active.length > 0 && !state.inBlockComment) {
+    if (active.length > 0 && !lineStartInBlockComment && !lineStartInTemplate) {
       const top = active[active.length - 1];
       collectCallNames(line, top.calls);
-      if (top.kind === 'const' && lineNo > top.startLine) {
+      if (top.kind === 'test' && top.testAssertions) {
+        collectTestAssertionTokens(line, top.testAssertions);
+      } else if (top.kind === 'const' && lineNo > top.startLine) {
         parseConstTableLine(line, top.tableEntries);
       } else if ((top.kind === 'interface' || top.kind === 'class' || top.kind === 'enum') && lineNo > top.startLine) {
         parseMemberPreviewLine(line, top.kind, top.memberEntries);
@@ -1381,10 +1656,12 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
       }
     }
 
-    scanLineDynamicWiring(line, state.inBlockComment, dynamicReasonSet);
-    if (!state.inBlockComment && trimmed) {
-      // Mask comments & string interiors without mutating state.inBlockComment (owned by updateBraceDelta).
-      const codeLine = maskJsLineCommentsAndStrings(line, state.inBlockComment);
+    if (!lineStartInTemplate) {
+      scanLineDynamicWiring(line, lineStartInBlockComment, dynamicReasonSet);
+    }
+    if (!lineStartInBlockComment && !lineStartInTemplate && trimmed) {
+      // Mask comments & string interiors without mutating state.inBlockComment (owned by updateJsDelimiterDeltas).
+      const codeLine = maskJsLineCommentsAndStrings(line, lineStartInBlockComment);
       // CJS require(...) imports (including destructured bindings) — code context only.
       const reqCallRe = /\brequire\s*\(/g;
       let reqMatch: RegExpExecArray | null;
@@ -1434,10 +1711,12 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
         }
       }
     }
-    const bDelta = updateBracketDelta(line, state);
-    const delta = updateBraceDelta(line, state);
+    const { braceDelta: delta, bracketDelta: bDelta } = updateJsDelimiterDeltas(line, state);
     depth = Math.max(0, depth + delta);
     bracketDepth = Math.max(0, bracketDepth + bDelta);
+    while (describeEntryDepths.length > 0 && depth <= describeEntryDepths[describeEntryDepths.length - 1]) {
+      describeEntryDepths.pop();
+    }
 
     while (active.length > 0) {
       const top = active[active.length - 1];
@@ -1666,10 +1945,11 @@ export function extractSingleFileWithVor(options: {
     if (!localSymNuid.has(sym.name)) {
       localSymNuid.set(sym.name, symNuid);
     }
-    const callsPreviewRaw = sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ') : '';
-    const callsPreview = callsPreviewRaw.slice(0, 120);
-    const callsTotalCount = sym.calls.length;
-    const callsPreviewTruncated = sym.calls.length > 6 || callsPreviewRaw.length > 120;
+    const {
+      preview: callsPreview,
+      totalCount: callsTotalCount,
+      truncated: callsPreviewTruncated,
+    } = formatCallsPreview(sym.calls, 6, 120);
     const symSummaryText = sym.docSummary
       ? `${sym.kind} ${sym.name} (${sym.span}): ${sym.docSummary}`.slice(0, 400)
       : sym.signature
@@ -1706,6 +1986,7 @@ export function extractSingleFileWithVor(options: {
         ...(callsPreview ? { calls_preview: callsPreview } : {}),
         ...(callsTotalCount > 0 ? { callsTotalCount } : {}),
         ...(callsPreviewTruncated ? { callsPreviewTruncated: true } : {}),
+        ...(sym.kind === 'test' && sym.testAssertionsSummary ? { test_assertions_summary: sym.testAssertionsSummary } : {}),
       },
       boundary: {
         state: 'open',
@@ -2511,11 +2792,26 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const skipLinksArray = Boolean(options.skipLinksArray);
   const onLink = options.onLink;
   let linkCount = 0;
+  const linkStringPool = new Map<string, string>();
+  const internLinkString = (value: string): string => {
+    const existing = linkStringPool.get(value);
+    if (existing !== undefined) return existing;
+    if (linkStringPool.size < 64) {
+      linkStringPool.set(value, value);
+    }
+    return value;
+  };
   const emitLink = (link: CoreLinkRecord): void => {
     linkCount += 1;
-    onLink?.(link);
+    const normalized: CoreLinkRecord = {
+      ...link,
+      relationshipType: internLinkString(link.relationshipType),
+      direction: internLinkString(link.direction) as CoreLinkRecord['direction'],
+      ...(link.axis ? { axis: internLinkString(link.axis) as CoreLinkRecord['axis'] } : {}),
+    };
+    onLink?.(normalized);
     if (!skipLinksArray) {
-      links.push(link);
+      links.push(normalized);
     }
   };
   const skipArena = Boolean(options.skipArena);
@@ -2838,10 +3134,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           exportedSymbolsByName.set(sym.name, [existingExp, entry]);
         }
       }
-      const callsPreviewRaw = !sealed && sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ') : '';
-      const callsPreview = callsPreviewRaw.slice(0, 120);
-      const callsTotalCount = !sealed ? sym.calls.length : 0;
-      const callsPreviewTruncated = !sealed && (sym.calls.length > 6 || callsPreviewRaw.length > 120);
+      const callsFmt = sealed
+        ? { preview: '', totalCount: 0, truncated: false }
+        : formatCallsPreview(sym.calls, 6, 120);
+      const callsPreview = callsFmt.preview;
+      const callsTotalCount = callsFmt.totalCount;
+      const callsPreviewTruncated = callsFmt.truncated;
       const symContentLines = sealed ? ['Sealed symbol.'] : [];
       const symSummaryText = sealed
         ? 'Sealed symbol'
@@ -2884,6 +3182,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           ...(!sealed && callsPreview ? { calls_preview: callsPreview } : {}),
           ...(!sealed && callsTotalCount > 0 ? { callsTotalCount } : {}),
           ...(!sealed && callsPreviewTruncated ? { callsPreviewTruncated: true } : {}),
+          ...(!sealed && sym.kind === 'test' && sym.testAssertionsSummary
+            ? { test_assertions_summary: sym.testAssertionsSummary }
+            : {}),
           ...(!sealed && sym.constTableSummary ? { const_table_summary: sym.constTableSummary } : {}),
           ...(!sealed && sym.isStatic ? { is_static: true } : {}),
           ...(!sealed ? { visibility: sym.visibility ?? (sym.isStatic ? 'static' : 'public') } : {}),

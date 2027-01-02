@@ -25,11 +25,28 @@ export interface YggdrasilExportTreeNode extends ContainerNode {
   readonly children?: readonly YggdrasilExportTreeNode[];
 }
 
+export type YggdrasilExportOrder = 'dfs' | 'bfs';
+
+export interface YggdrasilExportStats {
+  readonly emittedNodes: number;
+  readonly omittedNodes: number;
+  readonly truncatedByNodes: boolean;
+  readonly truncatedByDepth: boolean;
+}
+
+export interface YggdrasilExportResult {
+  readonly content: string;
+  readonly stats: YggdrasilExportStats;
+}
+
 export interface YggdrasilExportOptions {
   readonly observerClearance?: FieldVisibility;
   readonly role?: 'creator' | 'external';
   readonly maxDepth?: number;
   readonly maxNodes?: number;
+  readonly order?: YggdrasilExportOrder;
+  readonly includeOmittedMarker?: boolean;
+  readonly deterministicDateCreated?: string;
   readonly includeSeams?: boolean;
   readonly title?: string;
   readonly nodesById?:
@@ -208,6 +225,174 @@ function escapeXml(text: string): string {
   return out;
 }
 
+interface ExportSelectionPlan {
+  readonly selectedIds: Set<string>;
+  readonly omittedByParentId: Map<string, number>;
+  readonly omittedNodes: number;
+  readonly truncatedByNodes: boolean;
+  readonly truncatedByDepth: boolean;
+}
+
+function getVisibleChildren(
+  node: YggdrasilExportTreeNode,
+  observerClearance: FieldVisibility,
+  nodesById: YggdrasilExportOptions['nodesById'],
+  ancestors: ReadonlySet<string>,
+): YggdrasilExportTreeNode[] {
+  const rawChildren = resolveSortedChildren(node, nodesById);
+  const visibleChildren: YggdrasilExportTreeNode[] = [];
+  for (let i = 0; i < rawChildren.length; i += 1) {
+    const ch = rawChildren[i];
+    if (!ancestors.has(ch.id) && isContainerVisibleToObserver(ch, observerClearance)) {
+      visibleChildren.push(ch);
+    }
+  }
+  return visibleChildren;
+}
+
+/**
+ * Selects visible nodes to export in either DFS (default) or BFS level order,
+ * strictly excluding invisible/sealed subtrees from both output and omission counts.
+ */
+function selectExportNodes(
+  root: YggdrasilExportTreeNode,
+  observerClearance: FieldVisibility,
+  maxDepth: number,
+  maxNodes: number,
+  order: YggdrasilExportOrder,
+  nodesById: YggdrasilExportOptions['nodesById'],
+): ExportSelectionPlan {
+  const selectedIds = new Set<string>();
+  let truncatedByNodes = false;
+  let truncatedByDepth = false;
+
+  if (order === 'bfs') {
+    const queue: Array<{ node: YggdrasilExportTreeNode; depth: number; ancestors: Set<string> }> = [
+      { node: root, depth: 0, ancestors: new Set<string>([root.id]) },
+    ];
+    const queuedIds = new Set<string>([root.id]);
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
+      if (selectedIds.size >= maxNodes) {
+        truncatedByNodes = true;
+        break;
+      }
+      selectedIds.add(current.node.id);
+      const visibleChildren = getVisibleChildren(
+        current.node,
+        observerClearance,
+        nodesById,
+        current.ancestors,
+      );
+      if (visibleChildren.length === 0) continue;
+      if (current.depth >= maxDepth) {
+        truncatedByDepth = true;
+        continue;
+      }
+      for (let i = 0; i < visibleChildren.length; i += 1) {
+        const ch = visibleChildren[i];
+        if (queuedIds.has(ch.id)) continue;
+        queuedIds.add(ch.id);
+        const nextAncestors = new Set(current.ancestors);
+        nextAncestors.add(ch.id);
+        queue.push({ node: ch, depth: current.depth + 1, ancestors: nextAncestors });
+      }
+    }
+  } else {
+    const selectDfs = (
+      node: YggdrasilExportTreeNode,
+      depth: number,
+      ancestors: Set<string>,
+    ): void => {
+      if (ancestors.has(node.id) || selectedIds.has(node.id)) return;
+      if (!isContainerVisibleToObserver(node, observerClearance)) return;
+      if (selectedIds.size >= maxNodes) {
+        truncatedByNodes = true;
+        return;
+      }
+      selectedIds.add(node.id);
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(node.id);
+      const visibleChildren = getVisibleChildren(node, observerClearance, nodesById, nextAncestors);
+      if (visibleChildren.length === 0) return;
+      if (depth >= maxDepth) {
+        truncatedByDepth = true;
+        return;
+      }
+      for (let i = 0; i < visibleChildren.length; i += 1) {
+        if (selectedIds.size >= maxNodes) {
+          truncatedByNodes = true;
+          break;
+        }
+        selectDfs(visibleChildren[i], depth + 1, nextAncestors);
+      }
+    };
+    selectDfs(root, 0, new Set<string>());
+  }
+
+  // Visible-only count pass (never touches sealed/invisible nodes or leaks their counts).
+  const countedVisibleIds = new Set<string>();
+  const attributedOmittedIds = new Set<string>();
+  const omittedByParentId = new Map<string, number>();
+
+  const countUnselectedSubtree = (
+    node: YggdrasilExportTreeNode,
+    ancestors: Set<string>,
+  ): number => {
+    if (ancestors.has(node.id)) return 0;
+    if (!isContainerVisibleToObserver(node, observerClearance)) return 0;
+    countedVisibleIds.add(node.id);
+    let added = 0;
+    if (!selectedIds.has(node.id) && !attributedOmittedIds.has(node.id)) {
+      attributedOmittedIds.add(node.id);
+      added = 1;
+    }
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(node.id);
+    const visibleChildren = getVisibleChildren(node, observerClearance, nodesById, nextAncestors);
+    for (let i = 0; i < visibleChildren.length; i += 1) {
+      added += countUnselectedSubtree(visibleChildren[i], nextAncestors);
+    }
+    return added;
+  };
+
+  const countFromSelected = (
+    node: YggdrasilExportTreeNode,
+    ancestors: Set<string>,
+  ): void => {
+    if (ancestors.has(node.id)) return;
+    if (!isContainerVisibleToObserver(node, observerClearance)) return;
+    countedVisibleIds.add(node.id);
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(node.id);
+    const visibleChildren = getVisibleChildren(node, observerClearance, nodesById, nextAncestors);
+    let omittedHere = 0;
+    for (let i = 0; i < visibleChildren.length; i += 1) {
+      const ch = visibleChildren[i];
+      if (selectedIds.has(ch.id)) {
+        countFromSelected(ch, nextAncestors);
+      } else {
+        omittedHere += countUnselectedSubtree(ch, nextAncestors);
+      }
+    }
+    if (omittedHere > 0) {
+      omittedByParentId.set(node.id, (omittedByParentId.get(node.id) ?? 0) + omittedHere);
+    }
+  };
+
+  countFromSelected(root, new Set<string>());
+  const omittedNodes = Math.max(0, countedVisibleIds.size - selectedIds.size);
+
+  return {
+    selectedIds,
+    omittedByParentId,
+    omittedNodes,
+    truncatedByNodes,
+    truncatedByDepth,
+  };
+}
+
 /**
  * E1: Read-only pure-string serializer emitting bounded Mermaid (`flowchart TD` / `subgraph`)
  * syntax over any recursive Yggdrasil `ContainerNode` tree, honoring Envelope visibility.
@@ -215,37 +400,42 @@ function escapeXml(text: string): string {
 export function exportYggdrasilMermaid(
   root: YggdrasilExportTreeNode,
   options?: YggdrasilExportOptions,
-): string {
+): YggdrasilExportResult {
   const observerClearance = resolveObserverClearance(options);
   if (!root || !isContainerVisibleToObserver(root, observerClearance)) {
-    return 'flowchart TD\n%% empty\n';
+    return {
+      content: 'flowchart TD\n%% empty\n',
+      stats: {
+        emittedNodes: 0,
+        omittedNodes: 0,
+        truncatedByNodes: false,
+        truncatedByDepth: false,
+      },
+    };
   }
 
   const maxDepth = normalizePositiveBound(options?.maxDepth, DEFAULT_MAX_DEPTH);
   const maxNodes = normalizePositiveBound(options?.maxNodes, DEFAULT_MAX_NODES);
+  const order: YggdrasilExportOrder = options?.order === 'bfs' ? 'bfs' : 'dfs';
+  const includeOmittedMarker = options?.includeOmittedMarker === true;
   const includeSeams = options?.includeSeams !== false;
   const nodesById = options?.nodesById;
 
+  const plan = selectExportNodes(root, observerClearance, maxDepth, maxNodes, order, nodesById);
   const lines: string[] = ['flowchart TD'];
   const mermaidIdByContainerId = new Map<string, string>();
   const collectedSeams: ContainerSeamGrant[] = [];
   let leafCounter = 0;
   let subgraphCounter = 0;
   let emittedCount = 0;
-  let truncatedByNodes = false;
-  let truncatedByDepth = false;
 
-  const visit = (
+  const emitNode = (
     node: YggdrasilExportTreeNode,
     depth: number,
     ancestors: Set<string>,
   ): void => {
-    if (ancestors.has(node.id)) return;
+    if (ancestors.has(node.id) || !plan.selectedIds.has(node.id)) return;
     if (!isContainerVisibleToObserver(node, observerClearance)) return;
-    if (emittedCount >= maxNodes) {
-      truncatedByNodes = true;
-      return;
-    }
 
     emittedCount += 1;
     const indent = '  '.repeat(depth + 1);
@@ -254,14 +444,8 @@ export function exportYggdrasilMermaid(
     const nextAncestors = new Set(ancestors);
     nextAncestors.add(node.id);
 
-    const rawChildren = resolveSortedChildren(node, nodesById);
-    const visibleChildren: YggdrasilExportTreeNode[] = [];
-    for (let i = 0; i < rawChildren.length; i += 1) {
-      const ch = rawChildren[i];
-      if (!nextAncestors.has(ch.id) && isContainerVisibleToObserver(ch, observerClearance)) {
-        visibleChildren.push(ch);
-      }
-    }
+    const selectedChildren = getVisibleChildren(node, observerClearance, nodesById, nextAncestors)
+      .filter((ch) => plan.selectedIds.has(ch.id));
 
     if (includeSeams && Array.isArray(node.seams)) {
       for (let i = 0; i < node.seams.length; i += 1) {
@@ -269,23 +453,16 @@ export function exportYggdrasilMermaid(
       }
     }
 
-    if (visibleChildren.length > 0 && depth < maxDepth) {
+    if (selectedChildren.length > 0) {
       const sgId = `sg${subgraphCounter}`;
       subgraphCounter += 1;
       mermaidIdByContainerId.set(node.id, sgId);
       lines.push(`${indent}subgraph ${sgId}["${label}"]`);
-      for (let i = 0; i < visibleChildren.length; i += 1) {
-        if (emittedCount >= maxNodes) {
-          truncatedByNodes = true;
-          break;
-        }
-        visit(visibleChildren[i], depth + 1, nextAncestors);
+      for (let i = 0; i < selectedChildren.length; i += 1) {
+        emitNode(selectedChildren[i], depth + 1, nextAncestors);
       }
       lines.push(`${indent}end`);
     } else {
-      if (visibleChildren.length > 0 && depth >= maxDepth) {
-        truncatedByDepth = true;
-      }
       const nId = `n${leafCounter}`;
       leafCounter += 1;
       mermaidIdByContainerId.set(node.id, nId);
@@ -293,7 +470,7 @@ export function exportYggdrasilMermaid(
     }
   };
 
-  visit(root, 0, new Set<string>());
+  emitNode(root, 0, new Set<string>());
 
   if (includeSeams && collectedSeams.length > 0) {
     const seamLines = new Set<string>();
@@ -313,14 +490,26 @@ export function exportYggdrasilMermaid(
     }
   }
 
-  if (truncatedByNodes || truncatedByDepth) {
+  if (includeOmittedMarker && plan.omittedNodes > 0) {
+    lines.push(`%% [... ${plan.omittedNodes} omitted]`);
+  }
+
+  if (plan.truncatedByNodes || plan.truncatedByDepth) {
     const reasons: string[] = [];
-    if (truncatedByNodes) reasons.push(`maxNodes=${maxNodes}`);
-    if (truncatedByDepth) reasons.push(`maxDepth=${maxDepth}`);
+    if (plan.truncatedByNodes) reasons.push(`maxNodes=${maxNodes}`);
+    if (plan.truncatedByDepth) reasons.push(`maxDepth=${maxDepth}`);
     lines.push(`%% truncated: ${reasons.join(', ')}`);
   }
 
-  return `${lines.join('\n')}\n`;
+  return {
+    content: `${lines.join('\n')}\n`,
+    stats: {
+      emittedNodes: emittedCount,
+      omittedNodes: plan.omittedNodes,
+      truncatedByNodes: plan.truncatedByNodes,
+      truncatedByDepth: plan.truncatedByDepth,
+    },
+  };
 }
 
 /**
@@ -331,11 +520,17 @@ export function exportYggdrasilMermaid(
 export function exportYggdrasilOpml(
   root: YggdrasilExportTreeNode,
   options?: YggdrasilExportOptions,
-): string {
+): YggdrasilExportResult {
   const observerClearance = resolveObserverClearance(options);
   const titleText = escapeXml(options?.title || root?.label || root?.id || 'Yggdrasil');
   const maxDepth = normalizePositiveBound(options?.maxDepth, DEFAULT_MAX_DEPTH);
   const maxNodes = normalizePositiveBound(options?.maxNodes, DEFAULT_MAX_NODES);
+  const order: YggdrasilExportOrder = options?.order === 'bfs' ? 'bfs' : 'dfs';
+  const includeOmittedMarker = options?.includeOmittedMarker === true;
+  const deterministicDateCreated =
+    typeof options?.deterministicDateCreated === 'string' && options.deterministicDateCreated.trim().length > 0
+      ? options.deterministicDateCreated.trim()
+      : undefined;
   const nodesById = options?.nodesById;
 
   const lines: string[] = [
@@ -343,25 +538,37 @@ export function exportYggdrasilOpml(
     '<opml version="2.0">',
     '  <head>',
     `    <title>${titleText}</title>`,
-    '  </head>',
-    '  <body>',
   ];
+  if (deterministicDateCreated) {
+    lines.push(`    <dateCreated>${escapeXml(deterministicDateCreated)}</dateCreated>`);
+  }
+  lines.push('  </head>');
+  lines.push('  <body>');
 
+  if (!root || !isContainerVisibleToObserver(root, observerClearance)) {
+    lines.push('  </body>');
+    lines.push('</opml>');
+    return {
+      content: `${lines.join('\n')}\n`,
+      stats: {
+        emittedNodes: 0,
+        omittedNodes: 0,
+        truncatedByNodes: false,
+        truncatedByDepth: false,
+      },
+    };
+  }
+
+  const plan = selectExportNodes(root, observerClearance, maxDepth, maxNodes, order, nodesById);
   let emittedCount = 0;
-  let truncatedByNodes = false;
-  let truncatedByDepth = false;
 
-  const visit = (
+  const emitNode = (
     node: YggdrasilExportTreeNode,
     depth: number,
     ancestors: Set<string>,
   ): void => {
-    if (ancestors.has(node.id)) return;
+    if (ancestors.has(node.id) || !plan.selectedIds.has(node.id)) return;
     if (!isContainerVisibleToObserver(node, observerClearance)) return;
-    if (emittedCount >= maxNodes) {
-      truncatedByNodes = true;
-      return;
-    }
 
     emittedCount += 1;
     const indent = '  '.repeat(depth + 2);
@@ -380,47 +587,44 @@ export function exportYggdrasilOpml(
     const nextAncestors = new Set(ancestors);
     nextAncestors.add(node.id);
 
-    const rawChildren = resolveSortedChildren(node, nodesById);
-    const visibleChildren: YggdrasilExportTreeNode[] = [];
-    for (let i = 0; i < rawChildren.length; i += 1) {
-      const ch = rawChildren[i];
-      if (!nextAncestors.has(ch.id) && isContainerVisibleToObserver(ch, observerClearance)) {
-        visibleChildren.push(ch);
-      }
-    }
+    const selectedChildren = getVisibleChildren(node, observerClearance, nodesById, nextAncestors)
+      .filter((ch) => plan.selectedIds.has(ch.id));
+    const omittedHere = includeOmittedMarker ? (plan.omittedByParentId.get(node.id) ?? 0) : 0;
 
-    if (visibleChildren.length > 0 && depth < maxDepth) {
+    if (selectedChildren.length > 0 || omittedHere > 0) {
       lines.push(`${indent}<outline ${attrs.join(' ')}>`);
-      for (let i = 0; i < visibleChildren.length; i += 1) {
-        if (emittedCount >= maxNodes) {
-          truncatedByNodes = true;
-          break;
-        }
-        visit(visibleChildren[i], depth + 1, nextAncestors);
+      for (let i = 0; i < selectedChildren.length; i += 1) {
+        emitNode(selectedChildren[i], depth + 1, nextAncestors);
+      }
+      if (omittedHere > 0) {
+        lines.push(`${indent}  <outline text="[... ${omittedHere} omitted]"/>`);
       }
       lines.push(`${indent}</outline>`);
     } else {
-      if (visibleChildren.length > 0 && depth >= maxDepth) {
-        truncatedByDepth = true;
-      }
       lines.push(`${indent}<outline ${attrs.join(' ')}/>`);
     }
   };
 
-  if (root && isContainerVisibleToObserver(root, observerClearance)) {
-    visit(root, 0, new Set<string>());
-  }
+  emitNode(root, 0, new Set<string>());
 
-  if (truncatedByNodes || truncatedByDepth) {
+  if (plan.truncatedByNodes || plan.truncatedByDepth) {
     const reasons: string[] = [];
-    if (truncatedByNodes) reasons.push(`maxNodes=${maxNodes}`);
-    if (truncatedByDepth) reasons.push(`maxDepth=${maxDepth}`);
+    if (plan.truncatedByNodes) reasons.push(`maxNodes=${maxNodes}`);
+    if (plan.truncatedByDepth) reasons.push(`maxDepth=${maxDepth}`);
     lines.push(`    <!-- truncated: ${escapeXml(reasons.join(', '))} -->`);
   }
 
   lines.push('  </body>');
   lines.push('</opml>');
-  return `${lines.join('\n')}\n`;
+  return {
+    content: `${lines.join('\n')}\n`,
+    stats: {
+      emittedNodes: emittedCount,
+      omittedNodes: plan.omittedNodes,
+      truncatedByNodes: plan.truncatedByNodes,
+      truncatedByDepth: plan.truncatedByDepth,
+    },
+  };
 }
 
 /**
