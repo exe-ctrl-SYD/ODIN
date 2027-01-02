@@ -22,9 +22,22 @@ export const DEFAULT_QUARANTINE_MIN_SCARS = 2;
 
 export type CreditActorKind = 'creator' | 'user' | 'loopback-slm' | 'swarm' | 'system';
 
+function isDisallowedCreditKeyChar(code: number): boolean {
+  return (
+    code < 0x20 ||
+    code === 0x7f ||
+    code === 0x061c ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
 /**
- * Strips ASCII control chars, trims whitespace, and caps keys at `maxChars` (default 64)
- * to prevent unbounded string retention inside credit rings and provenance traces (RT-13).
+ * Strips ASCII control chars and Unicode BiDi controls/isolates, trims whitespace,
+ * and caps keys at `maxChars` (default 64) to prevent unbounded string retention and
+ * display-spoofing inside credit rings and provenance traces (RT-13, DF-0.1).
  */
 export function sanitizeCreditKey(raw: string, maxChars = MAX_CREDIT_KEY_CHARS): string {
   const cap = Math.max(1, Math.min(MAX_CREDIT_KEY_CHARS, Math.trunc(maxChars)));
@@ -32,7 +45,7 @@ export function sanitizeCreditKey(raw: string, maxChars = MAX_CREDIT_KEY_CHARS):
   let out = '';
   for (let i = 0; i < src.length && out.length < cap; i += 1) {
     const code = src.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
+    if (!isDisallowedCreditKeyChar(code)) {
       out += src[i];
     }
   }

@@ -150,6 +150,19 @@ function parseArityFromCardFields(fields: Readonly<Record<string, unknown>>): nu
   return null;
 }
 
+function extractPreviewTokenSet(preview: string): ReadonlySet<string> {
+  const out = new Set<string>();
+  const trimmed = preview.trim();
+  if (!trimmed) return out;
+  for (const raw of trimmed.split(/[\s,;]+/)) {
+    const cleaned = raw.replace(/(?:\.{2,}|…+)$/, '').replace(/\(\)$/, '').trim();
+    if (cleaned && cleaned !== '...' && cleaned !== '…') {
+      out.add(cleaned);
+    }
+  }
+  return out;
+}
+
 /**
  * Checks a slim code (`TEC`) card strictly against typed envelope fields
  * (`fields.members_preview`, `fields.calls_preview`, `fields.symbol_name`, `fields.symbol_kind`)
@@ -184,18 +197,20 @@ export function runAdvisoryCodeCardContractCheck(input: {
   const symbolKind = typeof fields.symbol_kind === 'string' ? fields.symbol_kind : '';
   const membersPreview = typeof fields.members_preview === 'string' ? fields.members_preview : '';
   const callsPreview = typeof fields.calls_preview === 'string' ? fields.calls_preview : '';
+  const memberTokens = extractPreviewTokenSet(membersPreview);
+  const callTokens = extractPreviewTokenSet(callsPreview);
 
   const missingMembers: string[] = [];
   for (const m of input.expectedMembers ?? []) {
     const clean = String(m ?? '').trim();
-    if (clean && !membersPreview.includes(clean)) {
+    if (clean && !memberTokens.has(clean)) {
       missingMembers.push(clean);
     }
   }
   const missingCalls: string[] = [];
   for (const c of input.expectedCalls ?? []) {
     const clean = String(c ?? '').trim();
-    if (clean && !callsPreview.includes(clean)) {
+    if (clean && !callTokens.has(clean)) {
       missingCalls.push(clean);
     }
   }

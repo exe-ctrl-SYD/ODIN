@@ -181,7 +181,6 @@ export function buildGeriFrekiVector(
         for (const ancestor of [...lineageParts, ...extraTags].slice(0, 8)) {
           const cleanAnc = String(ancestor).trim().toLowerCase();
           if (cleanAnc.length >= 2) {
-            tokenSet.add(cleanAnc);
             addFeature(`y:${cleanAnc}`, 1.8);
           }
         }
@@ -554,7 +553,7 @@ export class GeriFrekiIndex {
       for (let j = 0; j < queryTermDefs.length; j += 1) {
         const qt = queryTermDefs[j];
         if (!hasUint32(entry.tokenIds, qt.id)) continue;
-        matchedTerms.push(qt.tok);
+        if (qt.isRaw) matchedTerms.push(qt.tok);
         matchedIdf += qt.idf * (qt.isRaw ? 1.0 : 0.35);
         if (hasUint32(entry.titleTokenIds, qt.id)) {
           titleBoost += Math.min(0.18, qt.idf * 0.06);
