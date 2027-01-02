@@ -39,7 +39,30 @@ export interface ContainerNode {
   readonly metadata?: Readonly<Record<string, string | number | boolean>>;
 }
 
-export function clearanceRank(clearance: FieldVisibility): number {
+/**
+ * Fail-closed least-privilege clearance rank for an observer:
+ * unrecognized values always downgrade to `0` (`'public'`).
+ */
+export function observerClearanceRank(clearance: unknown): number {
+  switch (clearance) {
+    case 'public':
+      return 0;
+    case 'known-to-related':
+      return 1;
+    case 'hidden':
+      return 2;
+    case 'author-only':
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Fail-closed deny clearance rank for a required boundary/seam threshold:
+ * unrecognized values always escalate to `3` (`'author-only'`).
+ */
+export function requiredClearanceRank(clearance: unknown): number {
   switch (clearance) {
     case 'public':
       return 0;
@@ -52,6 +75,14 @@ export function clearanceRank(clearance: FieldVisibility): number {
     default:
       return 3;
   }
+}
+
+/**
+ * Backward-compatible alias for `requiredClearanceRank` (fail-closed deny on unknown values).
+ * New callers should explicitly choose `observerClearanceRank` vs `requiredClearanceRank`.
+ */
+export function clearanceRank(clearance: FieldVisibility): number {
+  return requiredClearanceRank(clearance);
 }
 
 function nonEmptyTrimmed(value: unknown): string | null {
