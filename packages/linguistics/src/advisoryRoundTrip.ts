@@ -18,7 +18,7 @@ import {
   type LexicalPos,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
-import { synthesizeScoredSentence } from './bragiEngine';
+import { isCodeIdentifierToken, synthesizeScoredSentence } from './bragiEngine';
 import { analyzeProseWithSaga } from './sagaProseEngine';
 
 export const ADVISORY_AUTO_SCAR_MAX_FP_MILLI = 50; // < 5% FP gate
@@ -38,6 +38,22 @@ export interface AdvisoryBragiSagaRoundTripResult {
   readonly discrepancies: readonly string[];
 }
 
+function hasExactIdentifierToken(text: string, ident: string): boolean {
+  if (!ident) return false;
+  let from = 0;
+  while (from <= text.length - ident.length) {
+    const idx = text.indexOf(ident, from);
+    if (idx === -1) return false;
+    const prev = idx > 0 ? text.charCodeAt(idx - 1) : 0;
+    const next = idx + ident.length < text.length ? text.charCodeAt(idx + ident.length) : 0;
+    const isIdentChar = (c: number): boolean =>
+      (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+    if (!isIdentChar(prev) && !isIdentChar(next)) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
 /**
  * Synthesizes a sentence via Bragi and re-parses it via Saga strictly in read-only
  * advisory mode (RT-18): zero scars or demotions are ever applied automatically.
@@ -51,7 +67,7 @@ export function runAdvisoryBragiSagaRoundTrip(input: {
 }): AdvisoryBragiSagaRoundTripResult {
   const synth = synthesizeScoredSentence({
     ...(input.promptText !== undefined ? { promptText: input.promptText } : {}),
-    ...(input.focusTitle !== undefined ? { focusTitle: input.focusTitle } : {}),
+    ...(input.focusTitle !== undefined ? { focusTerm: input.focusTitle } : {}),
     ...(input.targetSig !== undefined ? { targetSig: input.targetSig } : {}),
     seed: input.seed ?? 42,
     ...(input.lexicon ? { lexicon: input.lexicon } : {}),
@@ -63,15 +79,25 @@ export function runAdvisoryBragiSagaRoundTrip(input: {
   );
 
   const discrepancies: string[] = [];
-  const focusRaw = String(input.focusTitle ?? '').trim().toLowerCase();
-  const focusRecovered = !focusRaw
+  const focusTrimmed = String(input.focusTitle ?? '').trim();
+  const focusAscii = toAsciiLower(focusTrimmed);
+  const isIdentFocus = isCodeIdentifierToken(focusTrimmed);
+  const synthLow = toAsciiLower(synth.text);
+  const firstClause = synth.text.split(/[.,;]/, 1)[0] ?? '';
+  const focusRecovered = !focusAscii
     ? parsed.entities.length > 0
-    : synth.text.toLowerCase().includes(focusRaw) &&
-      (parsed.entities.some((e) => e.name.toLowerCase().includes(focusRaw)) ||
-        parsed.nounChunks.some((nc) => nc.text.toLowerCase().includes(focusRaw)));
+    : isIdentFocus
+      ? hasExactIdentifierToken(synth.text, focusTrimmed) &&
+        (parsed.entities.some((e) => toAsciiLower(e.name).includes(focusAscii)) ||
+          parsed.nounChunks.some((nc) => toAsciiLower(nc.text).includes(focusAscii)) ||
+          parsed.keyterms.some((kt) => toAsciiLower(kt.term).includes(focusAscii)) ||
+          hasExactIdentifierToken(firstClause, focusTrimmed))
+      : synthLow.includes(focusAscii) &&
+        (parsed.entities.some((e) => toAsciiLower(e.name).includes(focusAscii)) ||
+          parsed.nounChunks.some((nc) => toAsciiLower(nc.text).includes(focusAscii)));
 
   if (!focusRecovered) {
-    discrepancies.push(`advisory:focus_not_recovered:${focusRaw || 'none'}`);
+    discrepancies.push(`advisory:focus_not_recovered:${isIdentFocus ? focusTrimmed : (focusAscii || 'none')}`);
   }
   if (!synth.text.trim()) {
     discrepancies.push('advisory:empty_synthesis');
