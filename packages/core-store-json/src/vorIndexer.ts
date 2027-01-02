@@ -108,8 +108,8 @@ for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy
   EXCLUDED_DIRS.add(_extraDir);
 }
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go|c|cc|cpp|cxx|h|hh|hpp|hxx)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+[-_]test\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|[^/]*kunit[^/]*\.c)$/i;
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|c|cc|cpp|cxx|h|hh|hpp|hxx)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|[^/]+[-_]test\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|c)|test_[^/]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|c)|[^/]*kunit[^/]*\.c)$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
 const REEXPORT_FROM_RE = /^\s*export\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;

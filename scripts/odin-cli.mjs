@@ -218,6 +218,40 @@ async function main() {
   const cmd = rawArgs[0] === '--trace' ? 'trace' : (rawArgs[0] ?? 'doctor');
   const { flags, positional } = parseFlags(rawArgs[0] === '--trace' ? rawArgs.slice(1) : rawArgs.slice(1));
 
+  if (cmd === '--help' || cmd === '-h' || cmd === 'help' || rawArgs.includes('--help') || rawArgs.includes('-h')) {
+    console.log(
+      [
+        'Usage: odin-cli <command> [options]',
+        '',
+        'Commands:',
+        '  doctor      Check environment and vault health',
+        '  trace       Run a diagnostic trace',
+        '  snapshot    Capture a workspace snapshot',
+        '  diff        Diff two workspace snapshots',
+        '  status      Show workspace status',
+        '  ast-ear     Extract AST summary from a source file',
+        '  index-repo  Index a repository with Vor into a vault (dry-run unless --vault/--workspace is set)',
+        '  seams       Inspect cross-service or module seams',
+        '  cartridge   Build or inspect cartridge stacks',
+        '  export      Export Yggdrasil tree as Mermaid (mmd) or OPML (default --order bfs)',
+        '  demo        Run the proof demo',
+        '  luck-meter  Evaluate luck-meter diagnostics',
+        '',
+        'Common flags:',
+        '  --repo <path> | --self       Target repository for index-repo',
+        '  --vault <id> | --workspace   Target workspace/vault ID',
+        '  --data-dir <dir>             Root directory for vault storage',
+        '  --format <mmd|opml>          Output format for export',
+        '  --order <bfs|dfs>            Traversal order for export (default: bfs)',
+        '  --dry-run                    Run index-repo without writing to disk',
+        '  --out <file>                 Write export output to a file',
+        '  -h, --help                   Show this help message',
+      ].join('\n'),
+    );
+    process.exitCode = 0;
+    return;
+  }
+
   if (cmd === 'doctor') {
     const repoRoot = flags['repo-root'] ? path.resolve(flags['repo-root']) : REPO_ROOT;
     const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : undefined;
@@ -448,7 +482,8 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
+    const explicitDataDir = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim().length > 0;
+    const dataDir = explicitDataDir ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
     const workspaceId = flags.vault ?? flags.workspace;
     const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
     const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
@@ -475,6 +510,13 @@ async function main() {
     const dryRun = flags['dry-run'] === '1' || !workspaceId;
 
     if (dryRun) {
+      const dryRunNote =
+        explicitDataDir && !workspaceId && flags['dry-run'] !== '1'
+          ? 'Notice: --data-dir was provided without --vault <id> (or --workspace <id>); running in --dry-run mode without writing to disk. Pass --vault <id> to persist.'
+          : '';
+      if (dryRunNote) {
+        console.error(dryRunNote);
+      }
       const res = indexRepositoryWithVor({
         repoRoot,
         includeTests,
@@ -489,6 +531,7 @@ async function main() {
       const summary = {
         ok: true,
         dryRun: true,
+        ...(dryRunNote ? { note: dryRunNote } : {}),
         repoRoot,
         scope: normScope || null,
         serviceBox: normBox || null,
@@ -1369,7 +1412,7 @@ async function main() {
       return;
     }
 
-    const rawOrder = flags.order !== undefined ? String(flags.order).trim().toLowerCase() : 'dfs';
+    const rawOrder = flags.order !== undefined ? String(flags.order).trim().toLowerCase() : 'bfs';
     if (rawOrder !== 'dfs' && rawOrder !== 'bfs') {
       emitErr(
         'INVALID_FLAG_VALUE',
@@ -1392,7 +1435,7 @@ async function main() {
     if (inputCount === 0) {
       emitErr(
         'MISSING_INPUT',
-        'Usage: odin-cli export --format <mmd|opml> (--cartridge-dir <dir> | --shelf-dir <dir> | --vault-path <file> | --data-dir <dir> [--workspace <id>]) [--role external|creator] [--clearance <level>] [--max-depth N] [--max-nodes N] [--no-seams] [--title <text>] [--out <file>]',
+        'Usage: odin-cli export --format <mmd|opml> (--cartridge-dir <dir> | --shelf-dir <dir> | --vault-path <file> | --data-dir <dir> [--vault <id> | --workspace <id>]) [--order bfs|dfs] [--role external|creator] [--clearance <level>] [--max-depth N] [--max-nodes N] [--no-seams] [--title <text>] [--out <file>]',
       );
       return;
     }
@@ -1451,7 +1494,7 @@ async function main() {
           children,
         };
       } else {
-        const workspaceId = String(flags.workspace ?? 'default').trim() || 'default';
+        const workspaceId = String(flags.vault ?? flags.workspace ?? 'default').trim() || 'default';
         const vaultPath = hasVaultPath
           ? path.resolve(String(flags['vault-path']).trim())
           : resolveWorkspacePaths(path.resolve(String(flags['data-dir']).trim()), workspaceId).vaultPath;

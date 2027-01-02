@@ -13,7 +13,7 @@ import type {
 } from './vorIndexer.js';
 
 const TEST_FILE_RE =
-  /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
+  /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|[^/]+_test\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go)|test_[^/]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go))$/i;
 
 const PY_CLASS_RE = /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:/;
 const PY_DEF_RE = /^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/;
