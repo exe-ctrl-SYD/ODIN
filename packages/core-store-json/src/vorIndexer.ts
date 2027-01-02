@@ -73,14 +73,14 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOverflowSymbol?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly symbol: AstSymbolRecord }) => void; readonly onOverflowSeam?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly seam: VorSeamRecord }) => void; readonly includeNuidMigrationMap?: boolean; readonly onFileContentHash?: (relPath: string, contentSha256: string, sealed: boolean) => void; readonly onlyFiles?: ReadonlySet<string>; readonly skipConfigScan?: boolean;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOverflowSymbol?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly symbol: AstSymbolRecord }) => void; readonly onOverflowSeam?: (rec: { readonly relPath: string; readonly isSecret: boolean; readonly seam: VorSeamRecord }) => void; readonly includeNuidMigrationMap?: boolean; readonly onFileContentHash?: (relPath: string, contentSha256: string, sealed: boolean) => void; readonly onlyFiles?: ReadonlySet<string>; readonly skipConfigScan?: boolean; readonly includeDocs?: boolean;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
-  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string; readonly truncatedSymbolFilesCount?: number; readonly truncatedSeamFilesCount?: number; readonly nuidMigrationMap?: Readonly<Record<string, string>>;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string; readonly truncatedSymbolFilesCount?: number; readonly truncatedSeamFilesCount?: number; readonly nuidMigrationMap?: Readonly<Record<string, string>>; readonly docFileCount?: number; readonly docSectionCount?: number;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -2759,6 +2759,132 @@ export function discoverVorSourceFiles(
   return { relFiles, includeRoots, maxFiles, truncatedByCap, skippedDirs, cIncludeDirs, repoRoot, repoRootReal, overrideSet };
 }
 
+const MAX_DOC_FILES_DEFAULT = 128;
+const MAX_DOC_BYTES = 256 * 1024;
+const MAX_DOC_SECTIONS_PER_FILE = 32;
+const MAX_DOC_SECTION_BODY_CHARS = 1200;
+const MAX_DOC_DIR_DEPTH = 4;
+const DOC_EXT_RE = /\.md$/i;
+const DOC_HEADING_RE = /^(#{1,3})\s+(.*?)\s*#*\s*$/;
+
+export interface VorMarkdownSection {
+  readonly heading: string;
+  readonly level: 1 | 2 | 3;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly span: string;
+  readonly summary: string;
+  readonly body: string;
+}
+
+/**
+ * Pure single-pass deterministic Markdown heading splitter (`^#{1,3}\s+`) safe under
+ * the 96 MB heap budget (no `.split('\n')` or global `.match(/.../g)` arrays).
+ */
+function clipDocText(raw: string, maxLen = 200): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
+}
+
+export function extractMarkdownSections(
+  relPath: string,
+  sourceText: string,
+  options?: { readonly maxSections?: number; readonly maxBodyChars?: number },
+): VorMarkdownSection[] {
+  const normPath = normalizeRelPath(relPath);
+  const maxSections = Math.max(1, Math.min(128, Math.trunc(options?.maxSections ?? MAX_DOC_SECTIONS_PER_FILE)));
+  const maxBodyChars = Math.max(64, Math.min(8192, Math.trunc(options?.maxBodyChars ?? MAX_DOC_SECTION_BODY_CHARS)));
+
+  const sections: VorMarkdownSection[] = [];
+  let curHeading = '';
+  let curLevel: 1 | 2 | 3 = 1;
+  let curStartLine = 1;
+  let curBody = '';
+  let curSummary = '';
+  let curHasContent = false;
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  const flush = (endLine: number): void => {
+    if (sections.length >= maxSections) return;
+    if (!curHeading && !curHasContent) return;
+    const heading = curHeading || path.posix.basename(normPath) || normPath;
+    const safeEnd = Math.max(curStartLine, endLine);
+    const body = curBody.trim();
+    const summary = clipDocText(curSummary || heading, 200);
+    sections.push({
+      heading,
+      level: curLevel,
+      startLine: curStartLine,
+      endLine: safeEnd,
+      span: `${normPath}:${curStartLine}-${safeEnd}`,
+      summary,
+      body,
+    });
+  };
+
+  let lineNo = 0;
+  let start = 0;
+  while (start <= sourceText.length) {
+    const nl = sourceText.indexOf('\n', start);
+    const rawLine = nl === -1 ? sourceText.slice(start) : sourceText.slice(start, nl);
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    start = nl === -1 ? sourceText.length + 1 : nl + 1;
+    lineNo += 1;
+
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      const ch = trimmed[0];
+      let run = 0;
+      while (run < trimmed.length && trimmed[run] === ch) run += 1;
+      if (!inFence && run >= 3) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = run;
+      } else if (inFence && ch === fenceChar && run >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    } else if (!inFence) {
+      const hm = DOC_HEADING_RE.exec(line);
+      if (hm) {
+        const headingText = hm[2].trim();
+        if (headingText) {
+          flush(lineNo - 1);
+          if (sections.length >= maxSections) break;
+          curHeading = clipDocText(headingText, 160);
+          curLevel = Math.min(3, Math.max(1, hm[1].length)) as 1 | 2 | 3;
+          curStartLine = lineNo;
+          curBody = line;
+          curSummary = '';
+          curHasContent = true;
+          if (nl === -1) break;
+          continue;
+        }
+      }
+    }
+
+    if (trimmed.length > 0) {
+      curHasContent = true;
+      if (!curSummary) {
+        curSummary = trimmed.startsWith('```') || trimmed.startsWith('~~~') ? '' : trimmed;
+      }
+    }
+    if (curBody.length < maxBodyChars) {
+      const nextChunk = curBody.length > 0 ? `\n${line}` : line;
+      const room = maxBodyChars - curBody.length;
+      curBody += nextChunk.length <= room ? nextChunk : nextChunk.slice(0, room);
+    }
+
+    if (nl === -1) break;
+  }
+
+  flush(Math.max(1, lineNo));
+  return sections;
+}
+
 /**
  * Indexes repository source files into Odin cards (`MOD` + `TEC`), directional links
  * (`imports`, `exports`, `calls`, `tests`), and a populated `FactArena` with exact
@@ -3951,6 +4077,173 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     });
   }
 
+  // Opt-in deterministic Markdown doc section indexing (`--include-docs` / DF-3)
+  const includeDocs = Boolean(options.includeDocs);
+  let docFileCount = 0;
+  let docSectionCount = 0;
+  if (includeDocs) {
+    const docCap = Math.min(discovered.maxFiles, MAX_DOC_FILES_DEFAULT);
+    const seenDocRel = new Set<string>();
+    const docCandidates: string[] = [];
+    const visitedDocDirs = new Set<string>();
+    const scanDocDir = (absDir: string, depth: number, maxDepth: number): void => {
+      if (depth > maxDepth || docCandidates.length >= docCap || !isContainedInsideRoot(repoRootReal, absDir)) return;
+      let dirReal: string;
+      try {
+        dirReal = fs.realpathSync(absDir);
+      } catch {
+        return;
+      }
+      if (visitedDocDirs.has(dirReal)) return;
+      visitedDocDirs.add(dirReal);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (docCandidates.length >= docCap) break;
+        if (ent.name === '.' || ent.name === '..') continue;
+        if (EXCLUDED_FILES.has(ent.name) || isSecretOrEnvEntry(ent.name) || isProtectedDir(ent.name)) continue;
+        const absEntry = path.join(absDir, ent.name);
+        let lst: fs.Stats;
+        try {
+          lst = fs.lstatSync(absEntry);
+        } catch {
+          continue;
+        }
+        if (lst.isSymbolicLink() && !isContainedInsideRoot(repoRootReal, absEntry)) continue;
+        if (ent.isDirectory() || (lst.isSymbolicLink() && fs.statSync(absEntry).isDirectory())) {
+          if (isDirExcluded(ent.name, overrideSet)) continue;
+          if (depth < maxDepth) {
+            scanDocDir(absEntry, depth + 1, maxDepth);
+          }
+          continue;
+        }
+        if (!(ent.isFile() || lst.isSymbolicLink()) || !DOC_EXT_RE.test(ent.name)) continue;
+        if (!isContainedInsideRoot(repoRootReal, absEntry)) continue;
+        const relPath = normalizeRelPath(path.relative(repoRoot, absEntry));
+        if (!relPath || seenDocRel.has(relPath) || isSealedFile(relPath)) continue;
+        seenDocRel.add(relPath);
+        docCandidates.push(relPath);
+      }
+    };
+    scanDocDir(repoRoot, 0, 0);
+    const docsRoot = path.join(repoRoot, 'docs');
+    if (fs.existsSync(docsRoot) && isContainedInsideRoot(repoRootReal, docsRoot)) {
+      scanDocDir(docsRoot, 0, MAX_DOC_DIR_DEPTH);
+    }
+    docCandidates.sort(compareCodeUnit);
+    const docContainerId = normBox ? `box:${normBox}` : (normScope ? `scope:${normScope}` : 'vault:root');
+    let docIdx = 0;
+    for (const relPath of docCandidates) {
+      if (isSealedFile(relPath) || isSecretOrEnvEntry(path.posix.basename(relPath))) continue;
+      const absFile = path.join(repoRoot, relPath);
+      if (!isContainedInsideRoot(repoRootReal, absFile)) continue;
+      let text = '';
+      try {
+        const stat = fs.statSync(absFile);
+        if (!stat.isFile() || stat.size > MAX_DOC_BYTES) continue;
+        text = fs.readFileSync(absFile, 'utf8');
+      } catch {
+        continue;
+      }
+      const sections = extractMarkdownSections(relPath, text);
+      let lineCount = 1;
+      let nlPos = text.indexOf('\n');
+      while (nlPos !== -1) {
+        lineCount += 1;
+        nlPos = text.indexOf('\n', nlPos + 1);
+      }
+      const docFileNuid = `ODIN-DOC-${scopePrefix}${slugToken(relPath)}_${docIdx}`;
+      const fileSummary = sections[0]?.summary ?? `Markdown document ${relPath}`;
+      const fileContent = `Markdown document ${relPath} (${sections.length} section(s))`;
+      cards.push({
+        id: docFileNuid,
+        nuid: docFileNuid,
+        title: relPath,
+        type: 'DOC',
+        sig: 'DOC',
+        parentContainerId: docContainerId,
+        tags: [
+          'ast-ear',
+          'doc',
+          'vor-doc',
+          ...(scopeTag ? [scopeTag] : []),
+          ...(boxTag ? [boxTag] : []),
+        ],
+        content: fileContent,
+        fields: {
+          file_path: relPath,
+          span: `${relPath}:1-${lineCount}`,
+          section_count: sections.length,
+          summary: fileSummary,
+          parent_container_id: docContainerId,
+          ...(normScope ? { repo_scope: normScope } : {}),
+          ...(normBox ? { service_box: normBox } : {}),
+        },
+        boundary: {
+          state: 'open' as const,
+          ...defaultPermsForBoundaryState('open'),
+          clearance: 'public' as const,
+        },
+        version: 1,
+      });
+      docFileCount += 1;
+
+      for (let secIdx = 0; secIdx < sections.length; secIdx += 1) {
+        const sec = sections[secIdx];
+        const secNuid = `ODIN-DOC-SEC_${scopePrefix}${slugToken(relPath)}_${secIdx}`;
+        cards.push({
+          id: secNuid,
+          nuid: secNuid,
+          title: `${relPath} :: ${sec.heading}`,
+          type: 'DOC',
+          sig: 'DOC',
+          parentContainerId: docFileNuid,
+          tags: [
+            'ast-ear',
+            'doc',
+            'vor-doc-section',
+            ...(scopeTag ? [scopeTag] : []),
+            ...(boxTag ? [boxTag] : []),
+          ],
+          content: sec.body,
+          fields: {
+            file_path: relPath,
+            heading: sec.heading,
+            heading_level: sec.level,
+            start_line: sec.startLine,
+            end_line: sec.endLine,
+            span: sec.span,
+            summary: sec.summary,
+            parent_container_id: docFileNuid,
+            ...(normScope ? { repo_scope: normScope } : {}),
+            ...(normBox ? { service_box: normBox } : {}),
+          },
+          boundary: {
+            state: 'open' as const,
+            ...defaultPermsForBoundaryState('open'),
+            clearance: 'public' as const,
+          },
+          version: 1,
+        });
+        emitLink({
+          id: `${linkPrefix}ast-doc-${docIdx}-sec-${secIdx}`,
+          sourceNuid: docFileNuid,
+          targetNuid: secNuid,
+          relationshipType: 'contains',
+          direction: 'forward',
+          axis: 'compositional',
+          weightMilli: 900,
+        });
+        docSectionCount += 1;
+      }
+      docIdx += 1;
+    }
+  }
+
   attachPantheonOrganAliases(cards);
 
   const engine = options.skipEngine
@@ -3982,6 +4275,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     skippedExcludedDirs,
     truncatedSymbolFilesCount,
     truncatedSeamFilesCount,
+    ...(includeDocs ? { docFileCount, docSectionCount } : {}),
     ...(emptyScanHint ? { emptyScanHint } : {}),
     ...(nuidMigrationMap ? { nuidMigrationMap } : {}),
     files,

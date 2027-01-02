@@ -153,6 +153,8 @@ function assignDeterministicContainerParents(world, vaultId, options = {}) {
       parentId = explicitOwners.get(card.nuid);
     } else if (card.parentPlaceNuid) {
       parentId = card.parentPlaceNuid;
+    } else if (card.parentContainerId && world.cards.has(card.parentContainerId)) {
+      parentId = card.parentContainerId;
     } else {
       parentId = resolveDeterministicParentContainerId(card, vaultId) ?? vaultId;
     }
@@ -931,6 +933,7 @@ export function persistVorIndexToVault(options) {
   const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
   const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
   const includeTests = options.includeTests !== false;
+  const includeDocs = Boolean(options.includeDocs);
   const maxFiles = options.maxFiles !== undefined && Number.isFinite(options.maxFiles)
     ? Math.max(1, Math.min(HARD_VOR_MAX_FILES, Math.trunc(options.maxFiles)))
     : DEFAULT_VOR_MAX_FILES;
@@ -1039,6 +1042,8 @@ export function persistVorIndexToVault(options) {
 
     let fileCount = 0;
     let symbolCount = 0;
+    let docFileCount = 0;
+    let docSectionCount = 0;
     let linkCount = 0;
     let arenaFactCount = 0;
     let resolvedRoots = [];
@@ -1050,6 +1055,7 @@ export function persistVorIndexToVault(options) {
       const astRes = indexRepositoryWithVor({
         repoRoot,
         includeTests,
+        ...(includeDocs ? { includeDocs: true } : {}),
         maxFiles,
         skipEngine: true,
         skipFilesSummary: true,
@@ -1066,6 +1072,8 @@ export function persistVorIndexToVault(options) {
       });
       fileCount = astRes.fileCount;
       symbolCount = astRes.symbolCount;
+      docFileCount = astRes.docFileCount ?? 0;
+      docSectionCount = astRes.docSectionCount ?? 0;
       linkCount = astRes.linkCount;
       arenaFactCount = astRes.arenaFactCount;
       resolvedRoots = [...astRes.includeRoots];
@@ -1175,6 +1183,7 @@ export function persistVorIndexToVault(options) {
       truncatedByCap,
       fileCount,
       symbolCount,
+      ...(includeDocs ? { includeDocs: true, docFileCount, docSectionCount } : {}),
       linkCount,
       arenaFactCount,
       totalCards: world.cards.size,
