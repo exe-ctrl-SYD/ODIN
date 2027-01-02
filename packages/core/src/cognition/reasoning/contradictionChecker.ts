@@ -3,6 +3,21 @@
 // @intent: Detect within-voice and between-voice claim contradictions strictly from claim text polarity/modality, time-window ordering, slot-family exclusivity, rule-vs-instance tension, ended-state recurrence, and fate/cause uniqueness with zero canon writes and voice-level witness counting.
 
 import { compareCodeUnit } from '../../kernel/fixedMath';
+import type { CoreNodeBoundary, FieldVisibility } from '../../persistence/store';
+import {
+  findLowestCommonAncestor,
+  isContainerBoundaryVisibleToObserver,
+} from '../containerTree';
+import {
+  deriveWriteBoundarySourceFamilyId,
+  sanitizeCreditKey,
+  type CreditActorKind,
+} from '../lexicalCreditLedger';
+import {
+  LexicalOverlayView,
+  type LexicalSynsetNode,
+  type YggdrasilLexicalGraph,
+} from '../yggdrasilLexicalGraph';
 import {
   classifyClaimMode,
   extractClaimsFromPassages,
@@ -1344,4 +1359,247 @@ export function checkPassageContradictions(
 ): ContradictionCheckResult {
   const extracted = extractClaimsFromPassages(passages, options);
   return checkClaimContradictions(extracted.claims, { wordTables: options.wordTables });
+}
+
+export const DEFAULT_MAX_OPEN_FORKS_PER_CONTAINER = 8 as const;
+
+export type DialecticalForkStatus = 'open' | 'resolved' | 'superseded';
+
+export interface DialecticalForkBranch {
+  readonly branchId: string;
+  readonly status: DialecticalForkStatus;
+  readonly claimId: string;
+  readonly voice: string;
+  readonly quote: string;
+  readonly containerId: string;
+  readonly boundary?: CoreNodeBoundary;
+  readonly sourceFamilyIds: readonly string[];
+  readonly distinctSourceFamilyCount: number;
+  readonly overlay: LexicalOverlayView;
+}
+
+export interface DialecticalFork {
+  readonly forkId: string;
+  readonly containerId: string;
+  readonly lcaContainerId: string | null;
+  readonly status: DialecticalForkStatus;
+  readonly divergencePoint: string;
+  readonly discriminatingTestSlot: string;
+  readonly branchA: DialecticalForkBranch;
+  readonly branchB: DialecticalForkBranch;
+  readonly resolutionReceiptId: string | null;
+  readonly winningBranchId: string | null;
+}
+
+export interface BuildDialecticalForksOptions {
+  readonly conflicts: readonly StagedConflictNote[];
+  readonly baseLexicon: YggdrasilLexicalGraph;
+  readonly containerId?: string;
+  readonly observerClearance?: FieldVisibility;
+  readonly maxOpenForks?: number;
+  readonly existingOpenForkCount?: number;
+  readonly parentOf?: (containerId: string) => string | null;
+  readonly branchMetaByClaimId?: Readonly<Record<string, {
+    readonly containerId?: string;
+    readonly boundary?: CoreNodeBoundary;
+    readonly actorKind?: CreditActorKind;
+    readonly modelOrAuthorTag?: string;
+    readonly synsets?: readonly LexicalSynsetNode[];
+  }>>;
+}
+
+export interface BuildDialecticalForksResult {
+  readonly forks: readonly DialecticalFork[];
+  readonly skippedByCapCount: number;
+  readonly visibilityDigest: string;
+}
+
+function hashForkDigest(text: string): string {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x01000193 | 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code + i * 17) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Wave W4 Frontier Leap 4: Represents unresolved contradictions as first-class
+ * `DialecticalFork` objects pairing two isolated `LexicalOverlayView` hypothesis branches
+ * sharing an immutable base spine. Enforces strict LCA clearance non-interference,
+ * `maxOpenForks` cap (default 8, 0 disables), and zero averaged scores.
+ */
+export function buildDialecticalForksForContradictions(
+  options: BuildDialecticalForksOptions,
+): BuildDialecticalForksResult {
+  const containerId = sanitizeCreditKey(options.containerId ?? 'container:default') || 'container:default';
+  const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+  const maxOpenForks = Math.max(
+    0,
+    Math.min(DEFAULT_MAX_OPEN_FORKS_PER_CONTAINER, Math.trunc(options.maxOpenForks ?? DEFAULT_MAX_OPEN_FORKS_PER_CONTAINER)),
+  );
+  const existingOpen = Math.max(0, Math.trunc(options.existingOpenForkCount ?? 0));
+  const availableSlots = Math.max(0, maxOpenForks - existingOpen);
+
+  if (maxOpenForks === 0 || options.conflicts.length === 0) {
+    return {
+      forks: [],
+      skippedByCapCount: 0,
+      visibilityDigest: hashForkDigest(`${containerId}|${observerClearance}|forks=0`),
+    };
+  }
+
+  const metaMap = options.branchMetaByClaimId ?? {};
+  const sortedConflicts = options.conflicts
+    .slice()
+    .sort((a, b) => compareCodeUnit(a.noteId, b.noteId));
+
+  const forks: DialecticalFork[] = [];
+  let skippedByCapCount = 0;
+
+  for (let i = 0; i < sortedConflicts.length; i += 1) {
+    const c = sortedConflicts[i];
+    const metaA = Object.prototype.hasOwnProperty.call(metaMap, c.claimAId) ? metaMap[c.claimAId] : undefined;
+    const metaB = Object.prototype.hasOwnProperty.call(metaMap, c.claimBId) ? metaMap[c.claimBId] : undefined;
+    const bndA = metaA?.boundary;
+    const bndB = metaB?.boundary;
+
+    // Strict non-interference: lower-clearance callers see zero trace of sealed/author-only forks.
+    if (
+      !isContainerBoundaryVisibleToObserver(bndA, observerClearance) ||
+      !isContainerBoundaryVisibleToObserver(bndB, observerClearance)
+    ) {
+      continue;
+    }
+
+    if (forks.length >= availableSlots) {
+      skippedByCapCount += 1;
+      continue;
+    }
+
+    const cIdA = sanitizeCreditKey(metaA?.containerId ?? containerId) || containerId;
+    const cIdB = sanitizeCreditKey(metaB?.containerId ?? containerId) || containerId;
+    const lcaContainerId = typeof options.parentOf === 'function'
+      ? findLowestCommonAncestor(cIdA, cIdB, options.parentOf).lcaId
+      : (cIdA === cIdB ? cIdA : null);
+
+    const sfA = deriveWriteBoundarySourceFamilyId({
+      actorKind: metaA?.actorKind ?? 'user',
+      containerId: cIdA,
+      modelOrAuthorTag: metaA?.modelOrAuthorTag ?? c.voiceA,
+    });
+    const sfB = deriveWriteBoundarySourceFamilyId({
+      actorKind: metaB?.actorKind ?? 'user',
+      containerId: cIdB,
+      modelOrAuthorTag: metaB?.modelOrAuthorTag ?? c.voiceB,
+    });
+
+    const overlayA = new LexicalOverlayView(options.baseLexicon, {
+      observerClearance,
+      containerId: `${cIdA}:fork:${c.claimAId}`,
+      ...(bndA ? { boundary: bndA } : {}),
+    });
+    const overlayB = new LexicalOverlayView(options.baseLexicon, {
+      observerClearance,
+      containerId: `${cIdB}:fork:${c.claimBId}`,
+      ...(bndB ? { boundary: bndB } : {}),
+    });
+    if (metaA?.synsets && metaA.synsets.length > 0) {
+      overlayA.registerSynsetOverlay(metaA.synsets, { overwriteExisting: false });
+    }
+    if (metaB?.synsets && metaB.synsets.length > 0) {
+      overlayB.registerSynsetOverlay(metaB.synsets, { overwriteExisting: false });
+    }
+
+    const divergencePoint = `${c.subject}:${c.slotFamily ?? c.slot}:${c.underlyingKind}`;
+    const discriminatingTestSlot = `probe:${c.subject}.${c.slotFamily ?? c.slot}`;
+    const forkId = `fork:${hashForkDigest(`${containerId}|${c.claimAId}|${c.claimBId}`)}`;
+
+    forks.push({
+      forkId,
+      containerId,
+      lcaContainerId,
+      status: 'open',
+      divergencePoint,
+      discriminatingTestSlot,
+      branchA: {
+        branchId: `${forkId}:A`,
+        status: 'open',
+        claimId: c.claimAId,
+        voice: c.voiceA,
+        quote: c.quoteA,
+        containerId: cIdA,
+        ...(bndA ? { boundary: bndA } : {}),
+        sourceFamilyIds: [sfA],
+        distinctSourceFamilyCount: 1,
+        overlay: overlayA,
+      },
+      branchB: {
+        branchId: `${forkId}:B`,
+        status: 'open',
+        claimId: c.claimBId,
+        voice: c.voiceB,
+        quote: c.quoteB,
+        containerId: cIdB,
+        ...(bndB ? { boundary: bndB } : {}),
+        sourceFamilyIds: [sfB],
+        distinctSourceFamilyCount: 1,
+        overlay: overlayB,
+      },
+      resolutionReceiptId: null,
+      winningBranchId: null,
+    });
+  }
+
+  const digestPayload = [
+    `${containerId}|${observerClearance}|forks=${forks.length}`,
+    ...forks.map((f) => `${f.forkId}:${f.lcaContainerId ?? 'null'}:${f.divergencePoint}:${f.branchA.sourceFamilyIds.join(',')}:${f.branchB.sourceFamilyIds.join(',')}`),
+  ].join('|');
+
+  return {
+    forks,
+    skippedByCapCount,
+    visibilityDigest: hashForkDigest(digestPayload),
+  };
+}
+
+/**
+ * Resolves a `DialecticalFork` strictly on a discriminating receipt ID or explicit human ruling,
+ * archiving the losing branch as `superseded` (never silently deleted or averaged).
+ */
+export function resolveDialecticalFork(
+  fork: DialecticalFork,
+  resolution: {
+    readonly winningBranchId: string;
+    readonly evidenceReceiptId?: string;
+    readonly humanApproved?: boolean;
+  },
+): { readonly ok: true; readonly fork: DialecticalFork } | { readonly ok: false; readonly reason: string } {
+  const hasReceipt = typeof resolution.evidenceReceiptId === 'string' && resolution.evidenceReceiptId.trim().length > 0;
+  if (!hasReceipt && resolution.humanApproved !== true) {
+    return {
+      ok: false,
+      reason: 'Resolving a DialecticalFork requires a discriminating evidenceReceiptId or explicit humanApproved=true.',
+    };
+  }
+  const winIsA = resolution.winningBranchId === fork.branchA.branchId;
+  const winIsB = resolution.winningBranchId === fork.branchB.branchId;
+  if (!winIsA && !winIsB) {
+    return { ok: false, reason: `Unknown winningBranchId "${resolution.winningBranchId}".` };
+  }
+  return {
+    ok: true,
+    fork: {
+      ...fork,
+      status: 'resolved',
+      resolutionReceiptId: hasReceipt ? sanitizeCreditKey(resolution.evidenceReceiptId!) : 'human:approved',
+      winningBranchId: resolution.winningBranchId,
+      branchA: { ...fork.branchA, status: winIsA ? 'resolved' : 'superseded' },
+      branchB: { ...fork.branchB, status: winIsB ? 'resolved' : 'superseded' },
+    },
+  };
 }
