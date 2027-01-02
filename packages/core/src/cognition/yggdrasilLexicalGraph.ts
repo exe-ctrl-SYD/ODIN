@@ -131,6 +131,14 @@ export interface SlotScoringOptions {
   exclude?: readonly string[];
   limit?: number;
   habitBonusFn?: (conceptKey: string) => number;
+  troponymOf?: string;
+  causes?: string;
+  entails?: string;
+  derivesFrom?: string;
+  register?: LexicalRegister;
+  minIntensityMilli?: number;
+  maxIntensityMilli?: number;
+  requireFrameMatch?: boolean;
 }
 
 export interface ScoredSlotCandidate {
@@ -143,6 +151,100 @@ export interface ScoredSlotCandidate {
   positiveScore: number;
   negativePenalty: number;
   reasons: string[];
+}
+
+export type LexicalRegister = 'colloquial' | 'neutral' | 'formal' | 'technical' | 'archaic';
+
+export const LEXICAL_REGISTERS: readonly LexicalRegister[] = [
+  'colloquial',
+  'neutral',
+  'formal',
+  'technical',
+  'archaic',
+] as const;
+
+export const REGISTER_INTENSITY_MIN_MILLI = -1000 as const;
+export const REGISTER_INTENSITY_MAX_MILLI = 1000 as const;
+
+export interface LexicalDerivationLink {
+  readonly baseId: string;
+  readonly affixRuleId: string;
+}
+
+export interface LexicalRegisterPolarity {
+  readonly register: LexicalRegister;
+  readonly intensityMilli: number;
+}
+
+export type LexicalFrameWarningCode =
+  | 'LS-LEX-FRAME-TARGET-MISSING'
+  | 'LS-LEX-FRAME-CYCLE'
+  | 'LS-LEX-FRAME-REGISTER';
+
+export interface LexicalFrameWarning {
+  readonly code: LexicalFrameWarningCode;
+  readonly axis: 'troponymOf' | 'entails' | 'causes' | 'derivesFrom' | 'registerPolarity';
+  readonly target?: string;
+  readonly message: string;
+}
+
+const LEXICAL_REGISTER_LOOKUP: Record<string, LexicalRegister> = Object.assign(
+  Object.create(null) as Record<string, LexicalRegister>,
+  {
+    colloquial: 'colloquial',
+    neutral: 'neutral',
+    formal: 'formal',
+    technical: 'technical',
+    archaic: 'archaic',
+  },
+);
+
+export function clampRegisterIntensityMilli(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  const rounded = Math.round(value);
+  if (rounded === 0) return 0;
+  if (rounded < REGISTER_INTENSITY_MIN_MILLI) return REGISTER_INTENSITY_MIN_MILLI;
+  if (rounded > REGISTER_INTENSITY_MAX_MILLI) return REGISTER_INTENSITY_MAX_MILLI;
+  return rounded;
+}
+
+export function normalizeLexicalRegister(raw: string): LexicalRegister | null {
+  const clean = toAsciiLower(String(raw ?? '').trim());
+  if (!clean) return null;
+  return Object.prototype.hasOwnProperty.call(LEXICAL_REGISTER_LOOKUP, clean)
+    ? LEXICAL_REGISTER_LOOKUP[clean]
+    : null;
+}
+
+function normalizeDerivationLink(raw: LexicalDerivationLink | undefined): LexicalDerivationLink | undefined {
+  if (!raw || typeof raw.baseId !== 'string' || typeof raw.affixRuleId !== 'string') return undefined;
+  const baseId = toAsciiLower(raw.baseId.trim());
+  const affixRuleId = toAsciiLower(raw.affixRuleId.trim());
+  if (!baseId || !affixRuleId) return undefined;
+  return { baseId, affixRuleId };
+}
+
+function normalizeRegisterPolarity(raw: LexicalRegisterPolarity | undefined): LexicalRegisterPolarity | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const register = normalizeLexicalRegister(raw.register);
+  if (!register) return undefined;
+  return {
+    register,
+    intensityMilli: clampRegisterIntensityMilli(raw.intensityMilli),
+  };
+}
+
+function normalizeFrameRefList(raw: readonly string[] | undefined): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const clean = toAsciiLower(String(item ?? '').trim());
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export interface LexicalSynsetNode {
@@ -166,6 +268,11 @@ export interface LexicalSynsetNode {
   effects?: string[];
   primaryMaterial?: string;
   sizeCategory?: 'Micro' | 'Small' | 'Medium' | 'Large' | 'Colossal' | 'Abstract';
+  troponymOf?: string;
+  entails?: readonly string[];
+  causes?: readonly string[];
+  derivesFrom?: LexicalDerivationLink;
+  registerPolarity?: LexicalRegisterPolarity;
   status: LexicalStatus;
   provenance: string;
 }
@@ -187,6 +294,13 @@ export interface LexicalAssimilationProposal {
   hasSurfaceAnchor?: boolean;
   preconditions?: string[];
   effects?: string[];
+  primaryMaterial?: string;
+  sizeCategory?: LexicalSynsetNode['sizeCategory'];
+  troponymOf?: string;
+  entails?: readonly string[];
+  causes?: readonly string[];
+  derivesFrom?: LexicalDerivationLink;
+  registerPolarity?: LexicalRegisterPolarity;
   targetSynsetId?: string;
   mergeIntoSynsetId?: string;
   reviewed?: boolean;
@@ -214,13 +328,15 @@ export type LexicalDiagnosticCode =
   | 'LS-LEX-ARITY'
   | 'LS-LEX-EMPTY'
   | 'LS-LEX-RESERVED'
-  | 'LS-LEX-SEED-LOCK';
+  | 'LS-LEX-SEED-LOCK'
+  | 'LS-LEX-FRAME';
 
 export interface LexicalProposalEvaluation {
   ok: boolean;
   proposalKind: 'card.create' | 'card.update' | 'field.update' | 'entity.merge';
   decision: 'approved' | 'rejected' | 'archived';
   diagnosticCode?: LexicalDiagnosticCode;
+  frameWarnings?: LexicalFrameWarning[];
   reasons: string[];
   score: LexicalBranchScore;
   normalizedSynset?: LexicalSynsetNode;
@@ -294,6 +410,16 @@ export interface YggdrasilWordProfile {
   meronyms: string[];
   inflections: string[];
   isAnimate: boolean;
+  arity?: 0 | 1 | 2 | 3;
+  preconditions?: string[];
+  effects?: string[];
+  primaryMaterial?: string;
+  sizeCategory?: LexicalSynsetNode['sizeCategory'];
+  troponymOf?: string;
+  entails?: readonly string[];
+  causes?: readonly string[];
+  derivesFrom?: LexicalDerivationLink;
+  registerPolarity?: LexicalRegisterPolarity;
 }
 
 export interface YggdrasilLexiconSnapshot {
@@ -765,6 +891,11 @@ interface SeedInit {
   effects?: string[];
   primaryMaterial?: string;
   sizeCategory?: LexicalSynsetNode['sizeCategory'];
+  troponymOf?: string;
+  entails?: readonly string[];
+  causes?: readonly string[];
+  derivesFrom?: LexicalDerivationLink;
+  registerPolarity?: LexicalRegisterPolarity;
 }
 
 /**
@@ -783,6 +914,11 @@ export function toAsciiLower(value: string): string {
 }
 
 function mkSeed(s: SeedInit): LexicalSynsetNode {
+  const troponymOf = s.troponymOf ? toAsciiLower(s.troponymOf.trim()) : undefined;
+  const entails = normalizeFrameRefList(s.entails);
+  const causes = normalizeFrameRefList(s.causes);
+  const derivesFrom = normalizeDerivationLink(s.derivesFrom);
+  const registerPolarity = normalizeRegisterPolarity(s.registerPolarity);
   return {
     id: toAsciiLower(s.id),
     lemma: normalizeToken(s.lemma),
@@ -804,6 +940,11 @@ function mkSeed(s: SeedInit): LexicalSynsetNode {
     ...(s.effects ? { effects: dedupeStrings(s.effects) } : {}),
     ...(s.primaryMaterial ? { primaryMaterial: s.primaryMaterial } : {}),
     ...(s.sizeCategory ? { sizeCategory: s.sizeCategory } : {}),
+    ...(troponymOf ? { troponymOf } : {}),
+    ...(entails ? { entails } : {}),
+    ...(causes ? { causes } : {}),
+    ...(derivesFrom ? { derivesFrom } : {}),
+    ...(registerPolarity ? { registerPolarity } : {}),
     status: 'seed',
     provenance: 'yggdrasil-seed',
   };
@@ -2325,8 +2466,23 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
 ];
 
 function cloneSynset(s: LexicalSynsetNode): LexicalSynsetNode {
+  const troponymOf = typeof s.troponymOf === 'string' && s.troponymOf.trim()
+    ? toAsciiLower(s.troponymOf.trim())
+    : undefined;
+  const entails = normalizeFrameRefList(s.entails);
+  const causes = normalizeFrameRefList(s.causes);
+  const derivesFrom = normalizeDerivationLink(s.derivesFrom);
+  const registerPolarity = normalizeRegisterPolarity(s.registerPolarity);
+  const {
+    troponymOf: _dropTrop,
+    entails: _dropEntails,
+    causes: _dropCauses,
+    derivesFrom: _dropDerives,
+    registerPolarity: _dropReg,
+    ...rest
+  } = s;
   return {
-    ...s,
+    ...rest,
     hyponymIds: [...s.hyponymIds],
     meronymPartIds: [...s.meronymPartIds],
     holonymIds: [...s.holonymIds],
@@ -2337,6 +2493,11 @@ function cloneSynset(s: LexicalSynsetNode): LexicalSynsetNode {
     contextCueTags: [...s.contextCueTags],
     ...(s.preconditions ? { preconditions: [...s.preconditions] } : {}),
     ...(s.effects ? { effects: [...s.effects] } : {}),
+    ...(troponymOf ? { troponymOf } : {}),
+    ...(entails ? { entails } : {}),
+    ...(causes ? { causes } : {}),
+    ...(derivesFrom ? { derivesFrom } : {}),
+    ...(registerPolarity ? { registerPolarity } : {}),
   };
 }
 
@@ -3024,6 +3185,65 @@ export class YggdrasilLexicalGraph {
     return results;
   }
 
+  private resolveFrameFilterTarget(raw: string | undefined): { id: string; lemma: string } | null {
+    const clean = toAsciiLower(String(raw ?? '').trim());
+    if (!clean) return null;
+    const direct = this.getSynsetRaw(clean);
+    if (direct) return { id: direct.id, lemma: direct.lemma };
+    const hit = this.disambiguateWordSense(clean);
+    if (hit) return { id: hit.id, lemma: hit.lemma };
+    return { id: clean, lemma: normalizeToken(clean) };
+  }
+
+  private matchesTroponymTarget(node: Readonly<LexicalSynsetNode>, target: { id: string; lemma: string }): boolean {
+    let cur = node.troponymOf ? toAsciiLower(node.troponymOf.trim()) : '';
+    const visited = new Set<string>([node.id]);
+    let depth = 0;
+    while (cur && depth < 4 && !visited.has(cur)) {
+      visited.add(cur);
+      if (cur === target.id || cur === target.lemma) return true;
+      const parent = this.getSynsetRaw(cur);
+      if (!parent) break;
+      if (parent.id === target.id || parent.lemma === target.lemma) return true;
+      cur = parent.troponymOf ? toAsciiLower(parent.troponymOf.trim()) : '';
+      depth += 1;
+    }
+    return false;
+  }
+
+  private matchesFrameRefList(refs: readonly string[] | undefined, target: { id: string; lemma: string }): boolean {
+    if (!Array.isArray(refs) || refs.length === 0) return false;
+    for (let i = 0; i < refs.length; i += 1) {
+      const refClean = toAsciiLower(String(refs[i] ?? '').trim());
+      if (!refClean) continue;
+      if (refClean === target.id || refClean === target.lemma) return true;
+      const refNode = this.getSynsetRaw(refClean);
+      if (refNode && (refNode.id === target.id || refNode.lemma === target.lemma)) return true;
+    }
+    return false;
+  }
+
+  private matchesDerivationTarget(node: Readonly<LexicalSynsetNode>, target: { id: string; lemma: string }): boolean {
+    if (!node.derivesFrom) return false;
+    const baseClean = toAsciiLower(node.derivesFrom.baseId.trim());
+    if (!baseClean) return false;
+    if (baseClean === target.id || baseClean === target.lemma) return true;
+    const baseNode = this.getSynsetRaw(baseClean);
+    return Boolean(baseNode && (baseNode.id === target.id || baseNode.lemma === target.lemma));
+  }
+
+  public collectSkippedTbdIds(limit = 32): string[] {
+    const cap = Math.max(0, Math.trunc(limit));
+    if (cap === 0) return [];
+    const seen = new Set<string>();
+    for (const s of this.iterateSynsetsRaw()) {
+      if (s.status === 'tbd' && !s.id.endsWith('.part')) {
+        seen.add(s.id);
+      }
+    }
+    return Array.from(seen).sort(compareCodeUnit).slice(0, cap);
+  }
+
   public scoreCandidateWordsForSlot(options: SlotScoringOptions): ScoredSlotCandidate[] {
     const pos = normalizeLexicalPos(String(options.pos ?? 'NOUN')) ?? 'NOUN';
     const targetSig = options.targetSig ? options.targetSig.trim().toUpperCase() : '';
@@ -3038,6 +3258,24 @@ export class YggdrasilLexicalGraph {
     }
     const focusClean = options.focusTerm ? normalizeToken(options.focusTerm) : '';
     if (focusClean && !ctxTokens.includes(focusClean)) ctxTokens.unshift(focusClean);
+
+    const troponymTarget = options.troponymOf ? this.resolveFrameFilterTarget(options.troponymOf) : null;
+    const causesTarget = options.causes ? this.resolveFrameFilterTarget(options.causes) : null;
+    const entailsTarget = options.entails ? this.resolveFrameFilterTarget(options.entails) : null;
+    const derivesTarget = options.derivesFrom ? this.resolveFrameFilterTarget(options.derivesFrom) : null;
+    const registerTarget = options.register ? normalizeLexicalRegister(options.register) : null;
+    const hasIntensityBounds =
+      options.minIntensityMilli !== undefined || options.maxIntensityMilli !== undefined;
+    const minIntensityMilli = options.minIntensityMilli !== undefined
+      ? clampRegisterIntensityMilli(options.minIntensityMilli)
+      : REGISTER_INTENSITY_MIN_MILLI;
+    const maxIntensityMilli = options.maxIntensityMilli !== undefined
+      ? clampRegisterIntensityMilli(options.maxIntensityMilli)
+      : REGISTER_INTENSITY_MAX_MILLI;
+    const requireFrameMatch = options.requireFrameMatch === true;
+    const hasAnyFrameFilter = Boolean(
+      troponymTarget || causesTarget || entailsTarget || derivesTarget || registerTarget || hasIntensityBounds,
+    );
 
     const activeAntonymTargets = new Set<string>();
     if (focusClean) {
@@ -3070,7 +3308,85 @@ export class YggdrasilLexicalGraph {
       const effSig = this.resolveEffectiveSigInternal(s);
       let positiveScore = 0.25;
       let negativePenalty = 0;
+      let frameBonusMilli = 0;
       const reasons: string[] = [];
+
+      if (hasAnyFrameFilter) {
+        if (troponymTarget) {
+          if (this.matchesTroponymTarget(s, troponymTarget)) {
+            frameBonusMilli += 3200;
+            reasons.push(`troponymOf=${troponymTarget.lemma}`);
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        }
+        if (causesTarget) {
+          if (this.matchesFrameRefList(s.causes, causesTarget)) {
+            frameBonusMilli += 3200;
+            reasons.push(`causes=${causesTarget.lemma}`);
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        }
+        if (entailsTarget) {
+          if (this.matchesFrameRefList(s.entails, entailsTarget)) {
+            frameBonusMilli += 2800;
+            reasons.push(`entails=${entailsTarget.lemma}`);
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        }
+        if (derivesTarget) {
+          if (this.matchesDerivationTarget(s, derivesTarget)) {
+            frameBonusMilli += 3000;
+            reasons.push(`derivesFrom=${derivesTarget.lemma}`);
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        }
+        if (registerTarget) {
+          if (s.registerPolarity) {
+            if (s.registerPolarity.register === registerTarget) {
+              const clampedIntensity = clampRegisterIntensityMilli(s.registerPolarity.intensityMilli);
+              const inBounds = clampedIntensity >= minIntensityMilli && clampedIntensity <= maxIntensityMilli;
+              if (inBounds) {
+                frameBonusMilli += hasIntensityBounds ? 3000 : 2500;
+                reasons.push(`register=${registerTarget}:${clampedIntensity}`);
+              } else if (requireFrameMatch) {
+                continue;
+              } else {
+                frameBonusMilli += 1500;
+                reasons.push(`register=${registerTarget}:out-of-range`);
+              }
+            } else if (requireFrameMatch) {
+              continue;
+            } else {
+              frameBonusMilli -= 1000;
+              reasons.push(`register-mismatch=${s.registerPolarity.register}`);
+            }
+          } else if (s.tags.includes(registerTarget)) {
+            if (hasIntensityBounds && requireFrameMatch) {
+              continue;
+            }
+            frameBonusMilli += 1200;
+            reasons.push(`register-tag=${registerTarget}`);
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        } else if (hasIntensityBounds) {
+          if (s.registerPolarity) {
+            const clampedIntensity = clampRegisterIntensityMilli(s.registerPolarity.intensityMilli);
+            if (clampedIntensity < minIntensityMilli || clampedIntensity > maxIntensityMilli) {
+              if (requireFrameMatch) continue;
+            } else {
+              frameBonusMilli += 500;
+              reasons.push(`intensity=${clampedIntensity}`);
+            }
+          } else if (requireFrameMatch) {
+            continue;
+          }
+        }
+      }
 
       if (targetSig) {
         if (effSig === targetSig) {
@@ -3150,7 +3466,7 @@ export class YggdrasilLexicalGraph {
         }
       }
 
-      const netScoreMilli = quantizeToMilliInt(positiveScore - negativePenalty);
+      const netScoreMilli = quantizeToMilliInt(positiveScore - negativePenalty) + frameBonusMilli;
       const netScore = netScoreMilli / 1000;
       scored.push({
         lemma: s.lemma.replace(/_/g, ' '),
@@ -3165,7 +3481,7 @@ export class YggdrasilLexicalGraph {
       });
     }
 
-    scored.sort((a, b) => b.score - a.score || b.positiveScore - a.positiveScore || compareCodeUnit(a.lemma, b.lemma));
+    scored.sort((a, b) => (b.scoreMilli ?? 0) - (a.scoreMilli ?? 0) || b.positiveScore - a.positiveScore || compareCodeUnit(a.lemma, b.lemma));
     return scored.slice(0, limit);
   }
 
@@ -3451,18 +3767,140 @@ export class YggdrasilLexicalGraph {
       meronyms: this.collectInheritedMeronyms(synset.id),
       inflections: [...synset.inflections],
       isAnimate,
+      ...(synset.arity !== undefined ? { arity: synset.arity } : {}),
+      ...(synset.preconditions ? { preconditions: [...synset.preconditions] } : {}),
+      ...(synset.effects ? { effects: [...synset.effects] } : {}),
+      ...(synset.primaryMaterial ? { primaryMaterial: synset.primaryMaterial } : {}),
+      ...(synset.sizeCategory ? { sizeCategory: synset.sizeCategory } : {}),
+      ...(synset.troponymOf ? { troponymOf: synset.troponymOf } : {}),
+      ...(synset.entails ? { entails: [...synset.entails] } : {}),
+      ...(synset.causes ? { causes: [...synset.causes] } : {}),
+      ...(synset.derivesFrom ? { derivesFrom: { ...synset.derivesFrom } } : {}),
+      ...(synset.registerPolarity ? { registerPolarity: { ...synset.registerPolarity } } : {}),
     };
   }
 
+  private resolveFrameRefLemmas(refs: readonly string[] | undefined): string[] {
+    if (!Array.isArray(refs) || refs.length === 0) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < refs.length; i += 1) {
+      const refClean = toAsciiLower(String(refs[i] ?? '').trim());
+      if (!refClean) continue;
+      const node = this.getSynsetRaw(refClean) ?? this.disambiguateWordSense(refClean);
+      if (node && node.status === 'tbd') continue;
+      const label = node ? node.lemma.replace(/_/g, ' ') : refClean.replace(/\.(?:[nvrapcdi]|prn)\.\d+$/, '').replace(/_/g, ' ');
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out.sort(compareCodeUnit);
+  }
+
+  private collectTroponymChildren(target: { id: string; lemma: string }): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of this.iterateSynsetsRaw()) {
+      if (s.status === 'tbd' || !s.troponymOf) continue;
+      const tropClean = toAsciiLower(s.troponymOf.trim());
+      if (tropClean === target.id || tropClean === target.lemma) {
+        const label = s.lemma.replace(/_/g, ' ');
+        if (!seen.has(label)) {
+          seen.add(label);
+          out.push(label);
+        }
+      }
+    }
+    return out.sort(compareCodeUnit);
+  }
+
+  private collectDerivedLemmas(target: { id: string; lemma: string }, affixRuleFilter?: string): string[] {
+    const ruleClean = affixRuleFilter ? toAsciiLower(affixRuleFilter.trim()) : '';
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of this.iterateSynsetsRaw()) {
+      if (s.status === 'tbd' || !s.derivesFrom) continue;
+      if (ruleClean && toAsciiLower(s.derivesFrom.affixRuleId) !== ruleClean) continue;
+      if (!this.matchesDerivationTarget(s, target)) continue;
+      const label = s.lemma.replace(/_/g, ' ');
+      if (!seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out.sort(compareCodeUnit);
+  }
+
   /**
-   * Answers Tracery dynamic `lex:<target>.<relation>` and `lex:score:<POS>:<SIG_OR_TERM>` queries deterministically.
-   * Examples: `canine.hyponym`, `dog.meronym`, `jump.synonym`, `FAU.sig`, `VERB.pos`, `PREP.pos`, `score:ADJ:FLO`, `taco.gloss`.
+   * Answers Tracery dynamic `lex:<target>.<relation>`, `lex:score:<POS>:<SIG_OR_TERM>`,
+   * `lex:frame:<axis>:<target>`, `lex:morph:<affixRule>:<target>`, and
+   * `lex:register:<reg>[:<POS>[:<focus>]]` queries deterministically.
    */
   public queryLexicalPool(expr: string): string[] {
     const trimmed = String(expr ?? '').trim();
     if (!trimmed) return [];
+    const lowTrimmed = toAsciiLower(trimmed);
 
-    if (trimmed.toLowerCase().startsWith('score:')) {
+    if (lowTrimmed.startsWith('frame:')) {
+      const rest = trimmed.slice(6);
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx <= 0) return [];
+      const axis = toAsciiLower(rest.slice(0, colonIdx).trim());
+      const targetArg = rest.slice(colonIdx + 1).trim();
+      const targetNode = this.getSynsetRaw(toAsciiLower(targetArg)) ?? this.disambiguateWordSense(targetArg);
+      if (!targetNode || targetNode.status === 'tbd') return [];
+      if (axis === 'causes' || axis === 'cause') return this.resolveFrameRefLemmas(targetNode.causes);
+      if (axis === 'entails' || axis === 'entail') return this.resolveFrameRefLemmas(targetNode.entails);
+      if (axis === 'troponymof') {
+        if (!targetNode.troponymOf) return [];
+        const parent = this.getSynsetRaw(toAsciiLower(targetNode.troponymOf));
+        if (parent && parent.status === 'tbd') return [];
+        return parent ? [parent.lemma.replace(/_/g, ' ')] : [targetNode.troponymOf.replace(/_/g, ' ')];
+      }
+      if (axis === 'troponym' || axis === 'troponyms') {
+        return this.collectTroponymChildren({ id: targetNode.id, lemma: targetNode.lemma });
+      }
+      if (axis === 'preconditions') return targetNode.preconditions ? [...targetNode.preconditions].sort(compareCodeUnit) : [];
+      if (axis === 'effects') return targetNode.effects ? [...targetNode.effects].sort(compareCodeUnit) : [];
+      if (axis === 'material') return targetNode.primaryMaterial ? [targetNode.primaryMaterial] : [];
+      if (axis === 'size') return targetNode.sizeCategory ? [targetNode.sizeCategory] : [];
+      if (axis === 'arity') return targetNode.arity !== undefined ? [String(targetNode.arity)] : [];
+      if (axis === 'register') return targetNode.registerPolarity ? [targetNode.registerPolarity.register] : [];
+      return [];
+    }
+
+    if (lowTrimmed.startsWith('morph:')) {
+      const rest = trimmed.slice(6);
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx <= 0) return [];
+      const affixRule = rest.slice(0, colonIdx).trim();
+      const targetArg = rest.slice(colonIdx + 1).trim();
+      const targetNode = this.getSynsetRaw(toAsciiLower(targetArg)) ?? this.disambiguateWordSense(targetArg);
+      const target = targetNode
+        ? { id: targetNode.id, lemma: targetNode.lemma }
+        : { id: toAsciiLower(targetArg), lemma: normalizeToken(targetArg) };
+      if (!target.id) return [];
+      return this.collectDerivedLemmas(target, affixRule);
+    }
+
+    if (lowTrimmed.startsWith('register:')) {
+      const parts = trimmed.split(':').map((p) => p.trim());
+      const reg = normalizeLexicalRegister(parts[1] ?? '');
+      if (!reg) return [];
+      const posArg = parts[2] ? normalizeLexicalPos(parts[2]) : 'ADJ';
+      if (!posArg) return [];
+      const focusArg = parts[3] ? parts[3].trim() : '';
+      return this.scoreCandidateWordsForSlot({
+        pos: posArg,
+        register: reg,
+        ...(focusArg ? { focusTerm: focusArg } : {}),
+        requireFrameMatch: true,
+        limit: 8,
+      }).map((c) => c.lemma);
+    }
+
+    if (lowTrimmed.startsWith('score:')) {
       const parts = trimmed.split(':').map((p) => p.trim());
       const posArg = normalizeLexicalPos(parts[1] ?? 'ADJ') ?? 'ADJ';
       const targetArg = parts[2] ?? '';
@@ -3499,7 +3937,7 @@ export class YggdrasilLexicalGraph {
       return node ? [node.lemma, ...node.synonyms] : [];
     }
     const target = trimmed.slice(0, dotIdx).trim();
-    const rel = trimmed.slice(dotIdx + 1).trim().toLowerCase();
+    const rel = toAsciiLower(trimmed.slice(dotIdx + 1).trim());
 
     if (rel === 'sig') {
       const upperSig = target.toUpperCase();
@@ -3523,7 +3961,7 @@ export class YggdrasilLexicalGraph {
         .map((s) => s.lemma.replace(/_/g, ' '));
     }
 
-    const synset = this.disambiguateWordSense(target);
+    const synset = this.getSynsetRaw(toAsciiLower(target)) ?? this.disambiguateWordSense(target);
     if (!synset) return [];
 
     if (rel === 'hyponym' || rel === 'hyponyms' || rel === 'children') {
@@ -3555,6 +3993,45 @@ export class YggdrasilLexicalGraph {
     }
     if (rel === 'inflection' || rel === 'inflections') {
       return synset.inflections.map((s) => s.replace(/_/g, ' '));
+    }
+    if (rel === 'troponym' || rel === 'troponyms') {
+      return this.collectTroponymChildren({ id: synset.id, lemma: synset.lemma });
+    }
+    if (rel === 'troponymof') {
+      if (!synset.troponymOf) return [];
+      const parent = this.getSynsetRaw(toAsciiLower(synset.troponymOf));
+      if (parent && parent.status === 'tbd') return [];
+      return parent ? [parent.lemma.replace(/_/g, ' ')] : [synset.troponymOf.replace(/_/g, ' ')];
+    }
+    if (rel === 'causes' || rel === 'cause') {
+      return this.resolveFrameRefLemmas(synset.causes);
+    }
+    if (rel === 'entails' || rel === 'entail') {
+      return this.resolveFrameRefLemmas(synset.entails);
+    }
+    if (rel === 'derivesfrom' || rel === 'base') {
+      if (!synset.derivesFrom) return [];
+      const base = this.getSynsetRaw(toAsciiLower(synset.derivesFrom.baseId));
+      if (base && base.status === 'tbd') return [];
+      return base ? [base.lemma.replace(/_/g, ' ')] : [synset.derivesFrom.baseId.replace(/_/g, ' ')];
+    }
+    if (rel === 'derivatives' || rel === 'morph') {
+      return this.collectDerivedLemmas({ id: synset.id, lemma: synset.lemma });
+    }
+    if (rel === 'preconditions') {
+      return synset.preconditions ? [...synset.preconditions].sort(compareCodeUnit) : [];
+    }
+    if (rel === 'effects') {
+      return synset.effects ? [...synset.effects].sort(compareCodeUnit) : [];
+    }
+    if (rel === 'material') {
+      return synset.primaryMaterial ? [synset.primaryMaterial] : [];
+    }
+    if (rel === 'size') {
+      return synset.sizeCategory ? [synset.sizeCategory] : [];
+    }
+    if (rel === 'register') {
+      return synset.registerPolarity ? [synset.registerPolarity.register] : [];
     }
     return [];
   }
@@ -3602,6 +4079,11 @@ export class YggdrasilLexicalGraph {
       cpt_arity: node.arity ?? (node.pos === 'VERB' ? 1 : 0),
       cpt_preconditions: node.preconditions ?? [],
       cpt_effects: node.effects ?? [],
+      ...(node.troponymOf ? { cpt_troponym_of: node.troponymOf } : {}),
+      ...(node.entails ? { cpt_entails: [...node.entails] } : {}),
+      ...(node.causes ? { cpt_causes: [...node.causes] } : {}),
+      ...(node.derivesFrom ? { cpt_derives_from: { ...node.derivesFrom } } : {}),
+      ...(node.registerPolarity ? { cpt_register_polarity: { ...node.registerPolarity } } : {}),
       cpt_lexical_status: node.status,
     };
 
@@ -4436,6 +4918,184 @@ export class YggdrasilLexicalGraph {
       }
     }
 
+    // 6. Sparse Relational Frame Algebra validation (LS-LEX-FRAME)
+    const frameWarnings: LexicalFrameWarning[] = [];
+    let normalizedTroponymOf: string | undefined;
+    let normalizedEntails: string[] | undefined;
+    let normalizedCauses: string[] | undefined;
+    let normalizedDerivesFrom: LexicalDerivationLink | undefined;
+    let normalizedRegisterPolarity: LexicalRegisterPolarity | undefined;
+
+    if (proposal.troponymOf !== undefined) {
+      const tropRaw = toAsciiLower(String(proposal.troponymOf ?? '').trim());
+      if (!tropRaw) {
+        frameWarnings.push({
+          code: 'LS-LEX-FRAME-TARGET-MISSING',
+          axis: 'troponymOf',
+          message: 'troponymOf target must be a non-empty synset ID or lemma.',
+        });
+      } else if (tropRaw === candidateId || tropRaw === cleanLemma) {
+        frameWarnings.push({
+          code: 'LS-LEX-FRAME-CYCLE',
+          axis: 'troponymOf',
+          target: tropRaw,
+          message: `troponymOf cycle rejected: "${cleanLemma}" cannot be a troponym of itself.`,
+        });
+      } else {
+        const targetNode = this.getSynsetRaw(tropRaw) ?? this.disambiguateWordSense(tropRaw);
+        if (!targetNode) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-TARGET-MISSING',
+            axis: 'troponymOf',
+            target: tropRaw,
+            message: `troponymOf target "${tropRaw}" does not exist in active lexicon view.`,
+          });
+        } else if (proposal.pos === 'VERB' && targetNode.pos !== 'VERB') {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-TARGET-MISSING',
+            axis: 'troponymOf',
+            target: targetNode.id,
+            message: `troponymOf target "${targetNode.id}" has POS=${targetNode.pos}; expected VERB.`,
+          });
+        } else {
+          // Cycle walk up troponymOf chain
+          let cur = targetNode.troponymOf ? toAsciiLower(targetNode.troponymOf.trim()) : '';
+          const visited = new Set<string>([candidateId, targetNode.id]);
+          let foundCycle = false;
+          while (cur) {
+            if (cur === candidateId || cur === cleanLemma) {
+              foundCycle = true;
+              break;
+            }
+            if (visited.has(cur)) break;
+            visited.add(cur);
+            const next = this.getSynsetRaw(cur);
+            cur = next?.troponymOf ? toAsciiLower(next.troponymOf.trim()) : '';
+          }
+          if (foundCycle) {
+            frameWarnings.push({
+              code: 'LS-LEX-FRAME-CYCLE',
+              axis: 'troponymOf',
+              target: targetNode.id,
+              message: `troponymOf cycle rejected: ancestor chain of "${targetNode.id}" already references "${cleanLemma}".`,
+            });
+          } else {
+            normalizedTroponymOf = targetNode.id;
+          }
+        }
+      }
+    }
+
+    const validateFrameRefAxis = (
+      axis: 'entails' | 'causes',
+      rawList: readonly string[] | undefined,
+    ): string[] | undefined => {
+      if (rawList === undefined) return undefined;
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const rawItem of rawList) {
+        const refClean = toAsciiLower(String(rawItem ?? '').trim());
+        if (!refClean) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-TARGET-MISSING',
+            axis,
+            message: `${axis} entry must be a non-empty synset ID or lemma.`,
+          });
+          continue;
+        }
+        if (refClean === candidateId || refClean === cleanLemma) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-CYCLE',
+            axis,
+            target: refClean,
+            message: `${axis} self-cycle rejected: "${cleanLemma}" cannot reference itself.`,
+          });
+          continue;
+        }
+        const targetNode = this.getSynsetRaw(refClean) ?? this.disambiguateWordSense(refClean);
+        if (!targetNode) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-TARGET-MISSING',
+            axis,
+            target: refClean,
+            message: `${axis} target "${refClean}" does not exist in active lexicon view.`,
+          });
+          continue;
+        }
+        if (targetNode.id === candidateId) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-CYCLE',
+            axis,
+            target: targetNode.id,
+            message: `${axis} self-cycle rejected: "${cleanLemma}" resolved to itself.`,
+          });
+          continue;
+        }
+        if (!seen.has(targetNode.id)) {
+          seen.add(targetNode.id);
+          out.push(targetNode.id);
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    };
+
+    normalizedEntails = validateFrameRefAxis('entails', proposal.entails);
+    normalizedCauses = validateFrameRefAxis('causes', proposal.causes);
+
+    if (proposal.derivesFrom !== undefined) {
+      const baseClean = toAsciiLower(String(proposal.derivesFrom?.baseId ?? '').trim());
+      const affixClean = toAsciiLower(String(proposal.derivesFrom?.affixRuleId ?? '').trim());
+      if (!baseClean || !affixClean) {
+        frameWarnings.push({
+          code: 'LS-LEX-FRAME-TARGET-MISSING',
+          axis: 'derivesFrom',
+          ...(baseClean ? { target: baseClean } : {}),
+          message: 'derivesFrom requires both non-empty baseId and affixRuleId.',
+        });
+      } else if (baseClean === candidateId || baseClean === cleanLemma) {
+        frameWarnings.push({
+          code: 'LS-LEX-FRAME-CYCLE',
+          axis: 'derivesFrom',
+          target: baseClean,
+          message: `derivesFrom self-cycle rejected: "${cleanLemma}" cannot derive from itself.`,
+        });
+      } else {
+        const baseNode = this.getSynsetRaw(baseClean) ?? this.disambiguateWordSense(baseClean);
+        if (!baseNode) {
+          frameWarnings.push({
+            code: 'LS-LEX-FRAME-TARGET-MISSING',
+            axis: 'derivesFrom',
+            target: baseClean,
+            message: `derivesFrom baseId "${baseClean}" does not exist in active lexicon view.`,
+          });
+        } else {
+          normalizedDerivesFrom = { baseId: baseNode.id, affixRuleId: affixClean };
+        }
+      }
+    }
+
+    if (proposal.registerPolarity !== undefined) {
+      const reg = normalizeLexicalRegister(proposal.registerPolarity?.register ?? '');
+      const rawIntensity = proposal.registerPolarity?.intensityMilli;
+      if (!reg || typeof rawIntensity !== 'number' || !Number.isFinite(rawIntensity)) {
+        frameWarnings.push({
+          code: 'LS-LEX-FRAME-REGISTER',
+          axis: 'registerPolarity',
+          message: 'registerPolarity requires a valid register (colloquial|neutral|formal|technical|archaic) and finite intensityMilli.',
+        });
+      } else {
+        normalizedRegisterPolarity = {
+          register: reg,
+          intensityMilli: clampRegisterIntensityMilli(rawIntensity),
+        };
+      }
+    }
+
+    if (!diagnosticCode && frameWarnings.length > 0) {
+      diagnosticCode = 'LS-LEX-FRAME';
+      for (const fw of frameWarnings) reasons.push(fw.message);
+    }
+
     const ok = diagnosticCode === undefined;
     const targetNodeForSig = hypernymNode;
     let resolvedSig = proposal.sig ? proposal.sig.trim().toUpperCase() : '';
@@ -4502,6 +5162,13 @@ export class YggdrasilLexicalGraph {
         ...(proposal.hasSurfaceAnchor !== undefined ? { hasSurfaceAnchor: proposal.hasSurfaceAnchor } : {}),
         ...(proposal.preconditions ? { preconditions: dedupeStrings(proposal.preconditions) } : {}),
         ...(proposal.effects ? { effects: dedupeStrings(proposal.effects) } : {}),
+        ...(proposal.primaryMaterial ? { primaryMaterial: proposal.primaryMaterial } : {}),
+        ...(proposal.sizeCategory ? { sizeCategory: proposal.sizeCategory } : {}),
+        ...(normalizedTroponymOf ? { troponymOf: normalizedTroponymOf } : {}),
+        ...(normalizedEntails ? { entails: normalizedEntails } : {}),
+        ...(normalizedCauses ? { causes: normalizedCauses } : {}),
+        ...(normalizedDerivesFrom ? { derivesFrom: normalizedDerivesFrom } : {}),
+        ...(normalizedRegisterPolarity ? { registerPolarity: normalizedRegisterPolarity } : {}),
         status:
           proposal.reviewed === true || /^creator:/i.test(String(proposal.actor ?? ''))
             ? 'verified'
@@ -4536,6 +5203,7 @@ export class YggdrasilLexicalGraph {
       proposalKind,
       decision,
       ...(diagnosticCode ? { diagnosticCode } : {}),
+      ...(frameWarnings.length > 0 ? { frameWarnings } : {}),
       reasons,
       score: {
         goalScore,

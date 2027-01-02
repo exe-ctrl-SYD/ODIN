@@ -6,6 +6,7 @@ import {
   getDefaultYggdrasilLexicon,
   multiplyMilliInt,
   quantizeUnitScoreToMilliInt,
+  toAsciiLower,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { isLoopbackEndpoint } from './localModelBridge';
@@ -119,6 +120,7 @@ let inVectorBuild = false;
 export interface BuildGeriFrekiVectorOptions {
   readonly lexicon?: YggdrasilLexicalGraph;
   readonly viewScopeDigest?: string;
+  readonly includeFrameAxes?: boolean;
 }
 
 export function buildGeriFrekiVector(
@@ -184,6 +186,37 @@ export function buildGeriFrekiVector(
           }
         }
       }
+
+      // Opt-in sparse frame axes (troponymOf / causes) — disabled by default for hash invariance
+      if (options?.includeFrameAxes === true) {
+        const synset = resolved?.synset ?? lexicon.disambiguateWordSense(tok);
+        if (synset && synset.status !== 'tbd') {
+          if (synset.troponymOf) {
+            const tropTarget = lexicon.peekSynset(synset.troponymOf);
+            if (!tropTarget || tropTarget.status !== 'tbd') {
+              const tropLemma = toAsciiLower(
+                (tropTarget ? tropTarget.lemma : synset.troponymOf.replace(/\.(?:[nvrapcdi]|prn)\.\d+$/, '')).trim(),
+              );
+              if (tropLemma.length >= 2) {
+                addFeature(`f:troponym:${tropLemma}`, 0.9);
+              }
+            }
+          }
+          if (Array.isArray(synset.causes) && synset.causes.length > 0) {
+            const sortedCauses = [...synset.causes].sort(compareCodeUnit).slice(0, 4);
+            for (const ref of sortedCauses) {
+              const causeTarget = lexicon.peekSynset(ref);
+              if (causeTarget && causeTarget.status === 'tbd') continue;
+              const causeLemma = toAsciiLower(
+                (causeTarget ? causeTarget.lemma : ref.replace(/\.(?:[nvrapcdi]|prn)\.\d+$/, '')).trim(),
+              );
+              if (causeLemma.length >= 2) {
+                addFeature(`f:causes:${causeLemma}`, 0.9);
+              }
+            }
+          }
+        }
+      }
     }
 
     const { vector, normSq } = quantizeFloatToInt8(acc);
@@ -246,11 +279,13 @@ export interface GeriFrekiUpsertOptions {
   relations?: readonly string[];
   lexicon?: YggdrasilLexicalGraph;
   viewScopeDigest?: string;
+  includeFrameAxes?: boolean;
 }
 
 export interface GeriFrekiIndexOptions {
   readonly lexicon?: YggdrasilLexicalGraph;
   readonly viewScopeDigest?: string;
+  readonly includeFrameAxes?: boolean;
 }
 
 export class GeriFrekiIndex {
@@ -260,10 +295,12 @@ export class GeriFrekiIndex {
   private readonly docFreqById: number[] = [];
   private readonly lexicon?: YggdrasilLexicalGraph;
   private readonly viewScopeDigest?: string;
+  private readonly includeFrameAxes?: boolean;
 
   constructor(options?: GeriFrekiIndexOptions) {
     this.lexicon = options?.lexicon;
     this.viewScopeDigest = options?.viewScopeDigest;
+    this.includeFrameAxes = options?.includeFrameAxes;
   }
 
   public get size(): number {
@@ -342,9 +379,11 @@ export class GeriFrekiIndex {
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const effLex = extra?.lexicon ?? this.lexicon;
     const effDigest = extra?.viewScopeDigest ?? this.viewScopeDigest;
+    const effIncludeFrameAxes = extra?.includeFrameAxes ?? this.includeFrameAxes;
     const { vector, normSq, tokens } = buildGeriFrekiVector(combined, {
       ...(effLex ? { lexicon: effLex } : {}),
       ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+      ...(effIncludeFrameAxes !== undefined ? { includeFrameAxes: effIncludeFrameAxes } : {}),
     });
     const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
     const tokenIds = this.packTokenIds(tokens, MAX_ENTRY_TOKEN_IDS);
@@ -377,9 +416,11 @@ export class GeriFrekiIndex {
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const effLex = extra?.lexicon ?? this.lexicon;
     const effDigest = extra?.viewScopeDigest ?? this.viewScopeDigest;
+    const effIncludeFrameAxes = extra?.includeFrameAxes ?? this.includeFrameAxes;
     const offline = buildGeriFrekiVector(combined, {
       ...(effLex ? { lexicon: effLex } : {}),
       ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+      ...(effIncludeFrameAxes !== undefined ? { includeFrameAxes: effIncludeFrameAxes } : {}),
     });
     const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
     const tokenIds = this.packTokenIds(offline.tokens, MAX_ENTRY_TOKEN_IDS);
@@ -465,9 +506,11 @@ export class GeriFrekiIndex {
     if (this.entries.size === 0 || !query.trim()) return [];
     const effLex = options?.lexicon ?? this.lexicon;
     const effDigest = options?.viewScopeDigest ?? this.viewScopeDigest;
+    const effIncludeFrameAxes = options?.includeFrameAxes ?? this.includeFrameAxes;
     const q = buildGeriFrekiVector(query, {
       ...(effLex ? { lexicon: effLex } : {}),
       ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+      ...(effIncludeFrameAxes !== undefined ? { includeFrameAxes: effIncludeFrameAxes } : {}),
     });
     if (q.normSq === 0) return [];
     const qNorm = Math.sqrt(q.normSq);
