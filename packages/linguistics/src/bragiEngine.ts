@@ -112,7 +112,7 @@ function indefiniteArticleFor(phrase: string): 'a' | 'an' {
   if (/^[AEFHILMNORSX][A-Z0-9-]*$/.test(firstWord) && firstWord.length >= 2) return 'an';
   if (SILENT_H_RE.test(firstWord)) return 'an';
   if (CONSONANT_SOUND_VOWEL_RE.test(firstWord)) return 'a';
-  return VOWELS.has(firstWord[0].toLowerCase()) ? 'an' : 'a';
+  return VOWELS.has(toAsciiLower(firstWord[0])) ? 'an' : 'a';
 }
 
 function findMatchingCloseBracket(template: string, openIdx: number): number {
@@ -839,8 +839,44 @@ export function buildYggdrasilBragiGrammar(options: {
   return Object.assign(grammar, { skippedTbdIds });
 }
 
+const EXPLICIT_LORE_SIGS = new Set(['LOR', 'HIS', 'MYT', 'LEG', 'REL']);
+const TECHNICAL_CONTEXT_SIGS = new Set([
+  'TEC', 'MEC', 'MOD', 'FUN', 'CLS', 'SYS', 'COD', 'API', 'DAT', 'ALG', 'ARC', 'NET', 'SEC', 'ERR', 'TST', 'CFG', 'DOC',
+]);
+
+export function isCodeIdentifierToken(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /\s/.test(s)) return false;
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*_[A-Za-z0-9_$]+$/.test(s)) return true;
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s) && /(?:[a-z][A-Z]|[A-Z]{2,}[a-z])/.test(s)) return true;
+  return false;
+}
+
+function isTechnicalSynthesisContext(
+  targetSig: string,
+  rawFocus: string,
+  promptText: string | undefined,
+  register: LexicalRegister | undefined,
+): boolean {
+  if (register === 'technical') return true;
+  if (isCodeIdentifierToken(rawFocus)) return true;
+  if (TECHNICAL_CONTEXT_SIGS.has(targetSig)) return true;
+  const p = promptText ?? '';
+  return /\b(?:function|class|interface|module|import|export|def|return|async|struct)\b|[A-Za-z0-9_]\(\)|::|=>|->/.test(p);
+}
+
+function isLoreOrDefaultNarrativeCategory(sigCategoryLower: string): boolean {
+  return (
+    sigCategoryLower.includes('lore') ||
+    sigCategoryLower.includes('history') ||
+    sigCategoryLower.includes('myth') ||
+    sigCategoryLower.includes('narrative')
+  );
+}
+
 export interface ScoredSentenceInput {
   focusTerm?: string;
+  focusTitle?: string;
   targetSig?: string;
   promptText?: string;
   loreContextText?: string;
@@ -934,6 +970,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
 
   const rawFocus =
     input.focusTerm?.trim() ||
+    input.focusTitle?.trim() ||
     primaryTaxon?.subject ||
     primaryEnt?.name ||
     focalNode?.label ||
@@ -960,7 +997,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
 
   const affinities = lexicon.scoreTextSigAffinities(combinedText, {
     includeNeighbors: true,
-    titleTokens: [rawFocus.toLowerCase()],
+    titleTokens: [toAsciiLower(rawFocus)],
   });
 
   const targetSig = (
@@ -981,7 +1018,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     ...(focusProfile?.meronyms ?? []),
     ...(textacy?.keyterms.map((k) => k.term) ?? []),
   ]) {
-    for (const w of tok.toLowerCase().split(/[^a-z]+/)) {
+    for (const w of toAsciiLower(tok).split(/[^a-z]+/)) {
       if (w.length >= 3 && !contextTokens.includes(w)) contextTokens.push(w);
     }
   }
@@ -1009,8 +1046,9 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     });
   };
 
-  const focusLemma = focusProfile?.lemma ?? rawFocus.toLowerCase();
-  const focusDisplay = focusLemma.replace(/_/g, ' ');
+  const preserveIdent = isCodeIdentifierToken(rawFocus);
+  const focusLemma = preserveIdent ? rawFocus.trim() : (focusProfile?.lemma ?? toAsciiLower(rawFocus));
+  const focusDisplay = preserveIdent ? rawFocus.trim() : focusLemma.replace(/_/g, ' ');
   const hypernymDisplay = (focusProfile?.hypernym ?? primaryTaxon?.hypernym ?? 'concept').replace(/_/g, ' ');
   const meronyms = (
     focusProfile?.meronyms && focusProfile.meronyms.length > 0
@@ -1170,12 +1208,22 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     const pickedSpatialPrep = chooseDeterministicallyFromScored(spatialPrepCands, seed, 'spatial_prep', 'in');
     recordDecision('spatial_prep', 'ADP', pickedSpatialPrep.chosen, pickedSpatialPrep.score, 'yggdrasil-scored', pickedSpatialPrep.topAlternatives);
 
-    const sigCategory = getCategoryForSig(targetSig).toLowerCase();
+    const sigCategory = toAsciiLower(getCategoryForSig(targetSig));
     const firstSvoObj = textacy?.svoTriples[0]?.object;
-    const relationTarget =
-      firstSvoObj && firstSvoObj.toLowerCase() !== focusDisplay.toLowerCase()
-        ? firstSvoObj
-        : `the ${sigCategory} domain`;
+    const hasDistinctObj =
+      Boolean(firstSvoObj) && toAsciiLower(firstSvoObj!) !== toAsciiLower(focusDisplay);
+    const technicalCtx = isTechnicalSynthesisContext(targetSig, rawFocus, input.promptText, input.register);
+    const explicitLorePrompt =
+      !technicalCtx &&
+      typeof input.targetSig === 'string' &&
+      EXPLICIT_LORE_SIGS.has(input.targetSig.trim().toUpperCase());
+    const relationTarget = hasDistinctObj
+      ? firstSvoObj!
+      : technicalCtx
+        ? 'its target scope'
+        : isLoreOrDefaultNarrativeCategory(sigCategory) && !explicitLorePrompt
+          ? 'its target context'
+          : `the ${sigCategory} domain`;
 
     clause1 += `, ${pickedConj.chosen} ${pickedPron.chosen} ${pickedAdv.chosen} ${inflectedVerb} ${pickedSpatialPrep.chosen} ${relationTarget}`;
   }
