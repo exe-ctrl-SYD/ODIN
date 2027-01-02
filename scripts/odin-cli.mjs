@@ -1369,6 +1369,21 @@ async function main() {
       return;
     }
 
+    const rawOrder = flags.order !== undefined ? String(flags.order).trim().toLowerCase() : 'dfs';
+    if (rawOrder !== 'dfs' && rawOrder !== 'bfs') {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        `Invalid --order value "${String(flags.order)}". Expected dfs or bfs.`,
+      );
+      return;
+    }
+    const order = rawOrder;
+    const includeOmittedMarker = flags['include-omitted-marker'] === '1';
+    const deterministicDateCreated =
+      typeof flags['date-created'] === 'string' && flags['date-created'].trim()
+        ? flags['date-created'].trim()
+        : undefined;
+
     const hasCartridge = typeof flags['cartridge-dir'] === 'string' && flags['cartridge-dir'].trim().length > 0;
     const hasShelf = typeof flags['shelf-dir'] === 'string' && flags['shelf-dir'].trim().length > 0;
     const hasVaultPath = typeof flags['vault-path'] === 'string' && flags['vault-path'].trim().length > 0;
@@ -1467,13 +1482,16 @@ async function main() {
 
     const exportOpts = {
       role,
+      order,
       ...(observerClearance ? { observerClearance } : {}),
       ...(maxDepthParsed ? { maxDepth: maxDepthParsed.value } : {}),
       ...(maxNodesParsed ? { maxNodes: maxNodesParsed.value } : {}),
+      ...(includeOmittedMarker ? { includeOmittedMarker: true } : {}),
+      ...(deterministicDateCreated ? { deterministicDateCreated } : {}),
       ...(flags['no-seams'] === '1' ? { includeSeams: false } : {}),
       ...(typeof flags.title === 'string' && flags.title.trim() ? { title: flags.title.trim() } : {}),
     };
-    const rendered =
+    const { content: rendered, stats } =
       format === 'mmd'
         ? exportYggdrasilMermaid(exportTree, exportOpts)
         : exportYggdrasilOpml(exportTree, exportOpts);
@@ -1489,8 +1507,14 @@ async function main() {
           {
             ok: true,
             format,
+            order,
             outPath,
             bytes: Buffer.byteLength(rendered, 'utf8'),
+            emittedNodes: stats.emittedNodes,
+            omittedNodes: stats.omittedNodes,
+            truncated: stats.truncatedByNodes || stats.truncatedByDepth,
+            truncatedByNodes: stats.truncatedByNodes,
+            truncatedByDepth: stats.truncatedByDepth,
           },
           null,
           2,

@@ -41,6 +41,23 @@ function isIdentCharCode(code) {
   );
 }
 
+const LINK_STRING_POOL = new Map();
+function internLinkStr(value) {
+  if (typeof value !== 'string') return value;
+  const hit = LINK_STRING_POOL.get(value);
+  if (hit !== undefined) return hit;
+  if (LINK_STRING_POOL.size < 64) LINK_STRING_POOL.set(value, value);
+  return value;
+}
+
+function internLinkFields(link) {
+  if (!link) return link;
+  link.relationshipType = internLinkStr(link.relationshipType);
+  link.direction = internLinkStr(link.direction);
+  if (link.axis !== undefined) link.axis = internLinkStr(link.axis);
+  return link;
+}
+
 /**
  * Emits lightweight cross-module `references` links for uniquely named exported
  * symbols (length >= 6) via single-pass char-code scanning (no `.split('\n')` or
@@ -107,15 +124,17 @@ function emitExportedSymbolReferenceLinks(world, repoRoot, { maxRefsPerFile = 64
         id: `ref-${slugToken(relPath)}-${slugToken(ident)}`,
         sourceNuid: card.nuid,
         targetNuid: target.symNuid,
-        relationshipType: 'references',
-        direction: 'forward',
-        axis: 'causal',
+        relationshipType: internLinkStr('references'),
+        direction: internLinkStr('forward'),
+        axis: internLinkStr('causal'),
         weightMilli: 650,
       });
       fileRefs += 1;
       added += 1;
     }
   }
+  uniqueExports.clear();
+  ambiguousNames.clear();
   return added;
 }
 
@@ -141,7 +160,8 @@ function assignDeterministicContainerParents(world, vaultId, options = {}) {
       parentId = vaultId;
     }
     card.parentContainerId = parentId;
-    card.fields = { ...(card.fields ?? {}), parent_container_id: parentId };
+    if (!card.fields) card.fields = {};
+    card.fields.parent_container_id = parentId;
   }
 }
 
@@ -618,6 +638,13 @@ function main() {
       const astRes = indexRepositoryWithVor({
         repoRoot: REPO_ROOT,
         includeTests: flags.includeTests,
+        skipEngine: true,
+        skipFilesSummary: true,
+        skipArena: true,
+        skipLinksArray: true,
+        onLink: (link) => {
+          world.links.push(internLinkFields(link));
+        },
         ...(flags.noScripts ? { includeRoots: SRC_ONLY_INCLUDE_ROOTS } : {}),
       });
       fileCount = astRes.fileCount;
@@ -637,12 +664,7 @@ function main() {
           fileNuidByPath.set(card.fields.file_path, card.nuid);
         }
       }
-
-      for (const link of astRes.links) {
-        world.links.push(link);
-      }
       astRes.cards.length = 0;
-      astRes.links.length = 0;
     }
 
     let attachedModules = 0;
@@ -752,6 +774,7 @@ function main() {
     }
 
     assignDeterministicContainerParents(world, `vault:${wsPaths.id}`, { explicitOwners });
+    explicitOwners.clear();
     const callSiteRefLinksAdded = emitExportedSymbolReferenceLinks(world, REPO_ROOT);
 
     // Deduplicate links by (sourceNuid, targetNuid, relationshipType) and drop dangling links
@@ -790,6 +813,8 @@ function main() {
         writeIdx += 1;
       }
       world.links.length = writeIdx;
+      validNuids.clear();
+      seenBySource.clear();
     }
 
     // Spill large card bodies into OdrerirBlobStore without duplicate writes
@@ -798,7 +823,10 @@ function main() {
     let blobPruned = 0;
     let blobStats;
     {
-      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'), {
+        lruMaxEntries: 8,
+        lruMaxBytes: 16 * 1024,
+      });
       const liveSpilledNuids = new Set();
       for (const card of world.cards.values()) {
         if (!card || card.deleted) continue;
@@ -806,7 +834,8 @@ function main() {
           liveSpilledNuids.add(card.nuid);
           const res = blobStore.spillIfChanged(card.nuid, card.content);
           if (res.spilled) spilledBodies += 1;
-          card.fields = { ...(card.fields ?? {}), contentRef: res.meta.contentRef };
+          if (!card.fields) card.fields = {};
+          card.fields.contentRef = res.meta.contentRef;
           card.content = '';
         } else if (typeof card.fields?.contentRef === 'string' && blobStore.has(card.nuid)) {
           liveSpilledNuids.add(card.nuid);
@@ -821,7 +850,8 @@ function main() {
           const card = world.cards.get(nuid);
           const meta = blobStore.getMeta(nuid);
           if (card && meta) {
-            card.fields = { ...(card.fields ?? {}), contentRef: meta.contentRef };
+            if (!card.fields) card.fields = {};
+            card.fields.contentRef = meta.contentRef;
           }
         }
       }
@@ -1021,6 +1051,12 @@ export function persistVorIndexToVault(options) {
         repoRoot,
         includeTests,
         maxFiles,
+        skipEngine: true,
+        skipFilesSummary: true,
+        skipLinksArray: true,
+        onLink: (link) => {
+          world.links.push(internLinkFields(link));
+        },
         ...(includeRoots ? { includeRoots } : {}),
         ...(includeExcludedDirs ? { includeExcludedDirs } : {}),
         ...(followIncludes ? { followIncludes: true } : {}),
@@ -1047,11 +1083,7 @@ export function persistVorIndexToVault(options) {
         card.fields.summary = String(summary);
         world.cards.set(card.nuid, card);
       }
-      for (const link of astRes.links) {
-        world.links.push(link);
-      }
       astRes.cards.length = 0;
-      astRes.links.length = 0;
     }
 
     // Recompute cross-service seam links across all scopes in the vault
@@ -1079,7 +1111,10 @@ export function persistVorIndexToVault(options) {
     // Spill large card bodies into OdrerirBlobStore without duplicate writes
     let spilledBodies = 0;
     {
-      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'), {
+        lruMaxEntries: 8,
+        lruMaxBytes: 16 * 1024,
+      });
       const liveSpilledNuids = new Set();
       for (const card of world.cards.values()) {
         if (!card || card.deleted) continue;
@@ -1087,7 +1122,8 @@ export function persistVorIndexToVault(options) {
           liveSpilledNuids.add(card.nuid);
           const res = blobStore.spillIfChanged(card.nuid, card.content);
           if (res.spilled) spilledBodies += 1;
-          card.fields = { ...(card.fields ?? {}), contentRef: res.meta.contentRef };
+          if (!card.fields) card.fields = {};
+          card.fields.contentRef = res.meta.contentRef;
           card.content = '';
         } else if (typeof card.fields?.contentRef === 'string' && blobStore.has(card.nuid)) {
           liveSpilledNuids.add(card.nuid);
@@ -1100,7 +1136,8 @@ export function persistVorIndexToVault(options) {
           const card = world.cards.get(nuid);
           const meta = blobStore.getMeta(nuid);
           if (card && meta) {
-            card.fields = { ...(card.fields ?? {}), contentRef: meta.contentRef };
+            if (!card.fields) card.fields = {};
+            card.fields.contentRef = meta.contentRef;
           }
         }
       }

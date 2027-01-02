@@ -23,6 +23,9 @@ export {
   isContainerVisibleToObserver,
   resolveObserverClearance,
   type YggdrasilExportOptions,
+  type YggdrasilExportOrder,
+  type YggdrasilExportResult,
+  type YggdrasilExportStats,
   type YggdrasilExportTreeNode,
 } from '@workspace/core-store-json';
 export * from './server';

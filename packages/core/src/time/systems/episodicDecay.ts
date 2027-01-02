@@ -35,13 +35,22 @@ export function tickEpisodicMemoryDecay(
 
   for (const mem of memories) {
     const isUnitScale = mem.salience >= 0 && mem.salience <= 1;
-    const baseSalienceMilli = isUnitScale
+    const currentSalienceMilli = isUnitScale
       ? Math.round(mem.salience * 1000)
       : Math.max(0, Math.min(1000, Math.trunc(mem.salience)));
-    const ageTicks = Math.max(0, currentTick - Math.trunc(mem.tick ?? 0));
-    const decay = ageTicks * decayPerTickMilli;
-    const nextSalienceMilli = Math.max(0, baseSalienceMilli - decay);
-    if (nextSalienceMilli < baseSalienceMilli) {
+    let nextSalienceMilli: number;
+    if (typeof mem.baseSalienceMilli === 'number' && Number.isFinite(mem.baseSalienceMilli)) {
+      const clampedBase = Math.max(0, Math.min(1000, Math.trunc(mem.baseSalienceMilli)));
+      const ageTicks = Math.max(0, currentTick - Math.trunc(mem.tick ?? 0));
+      nextSalienceMilli = Math.max(0, clampedBase - ageTicks * decayPerTickMilli);
+      mem.lastDecayTick = Math.max(Math.trunc(mem.lastDecayTick ?? mem.tick ?? 0), currentTick);
+    } else {
+      const priorTick = Math.trunc(mem.lastDecayTick ?? mem.tick ?? 0);
+      const deltaTicks = Math.max(0, currentTick - priorTick);
+      nextSalienceMilli = Math.max(0, currentSalienceMilli - deltaTicks * decayPerTickMilli);
+      mem.lastDecayTick = Math.max(priorTick, currentTick);
+    }
+    if (nextSalienceMilli < currentSalienceMilli) {
       mem.salience = isUnitScale ? nextSalienceMilli / 1000 : nextSalienceMilli;
       decayedCount += 1;
     }
