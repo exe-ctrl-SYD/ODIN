@@ -78,7 +78,7 @@ export const ALL_NINE_LEXICAL_POS: readonly LexicalPos[] = [
   'DET',
   'INTJ',
 ] as const;
-export type LexicalStatus = 'seed' | 'tbd' | 'provisional' | 'verified';
+export type LexicalStatus = 'seed' | 'tbd' | 'provisional' | 'verified' | 'contested';
 
 export function isSeedSynset(node: LexicalSynsetNode | undefined | null): boolean {
   return Boolean(node && (node.status === 'seed' || node.provenance === 'yggdrasil-seed'));
@@ -5170,9 +5170,11 @@ export class YggdrasilLexicalGraph {
         ...(normalizedDerivesFrom ? { derivesFrom: normalizedDerivesFrom } : {}),
         ...(normalizedRegisterPolarity ? { registerPolarity: normalizedRegisterPolarity } : {}),
         status:
-          proposal.reviewed === true || /^creator:/i.test(String(proposal.actor ?? ''))
-            ? 'verified'
-            : 'provisional',
+          /^loopback[:-]/i.test(String(proposal.actor ?? '').trim())
+            ? 'provisional'
+            : proposal.reviewed === true || /^creator:/i.test(String(proposal.actor ?? ''))
+              ? 'verified'
+              : 'provisional',
         provenance: proposal.actor ?? 'self-trained-swarm',
       }
       : undefined;
@@ -5559,10 +5561,12 @@ export class YggdrasilLexicalGraph {
   /**
    * Safely prunes unenriched `.part` stubs and placeholder `auto-hypernym` boilerplate nodes.
    */
-  public pruneSyntheticStubs(): { removedIds: string[] } {
+  public pruneSyntheticStubs(options?: { readonly protectedIds?: ReadonlySet<string> }): { removedIds: string[] } {
+    const protectedIds = options?.protectedIds;
     const targets: string[] = [];
     for (const s of this.synsets.values()) {
       if (ROOT_SYNSET_IDS.has(s.id)) continue;
+      if (protectedIds && protectedIds.has(s.id)) continue;
       if (s.id.endsWith('.part') && (s.status === 'tbd' || /^Component\/phase of\b/i.test(s.gloss))) {
         targets.push(s.id);
       } else if (s.tags.includes('auto-hypernym') && /^Taxonomic category containing\b/i.test(s.gloss)) {

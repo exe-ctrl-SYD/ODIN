@@ -1756,6 +1756,8 @@ export interface LearnedConceptResult {
   synonyms?: string[];
   tags?: string[];
   contextCueTags?: string[];
+  sourceFamilyId?: string;
+  lexicalStatus?: 'seed' | 'tbd' | 'provisional' | 'verified' | 'contested';
   violations?: string[];
   errorReason?: string;
   telemetry?: {
@@ -2786,6 +2788,12 @@ export async function learnUnknownConceptLoop(
       (termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
         ? termSigCls.sig
         : undefined) ?? parentSig;
+    const stagedActorKind = mode === 'loopback-slm' ? 'loopback-slm' as const : 'user' as const;
+    const stagedSourceFamilyId = deriveWriteBoundarySourceFamilyId({
+      actorKind: stagedActorKind,
+      containerId: 'lexicon:default',
+      modelOrAuthorTag: telemModel || (mode === 'loopback-slm' ? 'loopback-slm' : 'manual'),
+    });
     const stagedProposal = {
       lemma: term,
       pos,
@@ -2794,6 +2802,8 @@ export async function learnUnknownConceptLoop(
       hypernymId: resolvedParentId,
       meronymParts: cleanMeronyms,
       synonyms: cleanSynonyms,
+      tags: [stagedSourceFamilyId],
+      reviewed: false,
       materializeMeronymStubs: false,
       overwrite: Boolean(options.forceRefresh),
       actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
@@ -2868,6 +2878,8 @@ export async function learnUnknownConceptLoop(
       synonyms: cleanSynonyms,
       tags: evaluation.normalizedSynset.tags,
       contextCueTags: evaluation.normalizedSynset.contextCueTags,
+      sourceFamilyId: stagedSourceFamilyId,
+      lexicalStatus: evaluation.normalizedSynset.status,
       ...(telemPrompt ? { telemetry: { latencyMs: telemLatencyMs, prompt: telemPrompt, rawResponse: telemRawResponse } } : {}),
     };
   }
@@ -2905,6 +2917,7 @@ export async function learnUnknownConceptLoop(
     meronymParts: cleanMeronyms,
     synonyms: cleanSynonyms,
     tags: [proposalSourceFamilyId],
+    reviewed: false,
     materializeMeronymStubs: false,
     overwrite: Boolean(options.forceRefresh),
     actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
@@ -3373,6 +3386,7 @@ export async function learnCompoundConceptLoop(
       ...(parentSig ? { sig: parentSig } : {}),
       hypernymId: rootFallback,
       tags: ['auto-hypernym', parentSourceFamilyId],
+      reviewed: false,
       materializeMeronymStubs: false,
       actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
       rationale: `Auto-bootstrapped parent hypernym for compound "${phrase}"`,
@@ -3422,6 +3436,7 @@ export async function learnCompoundConceptLoop(
     meronymParts: meronymComponents,
     synonyms: cleanSynonyms,
     tags: ['compound-concept', 'contextacy', compoundSourceFamilyId, ...parts],
+    reviewed: false,
     materializeMeronymStubs: false,
     overwrite: Boolean(options.forceRefresh),
     actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',

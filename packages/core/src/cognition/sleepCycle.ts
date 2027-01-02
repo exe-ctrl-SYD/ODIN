@@ -50,7 +50,16 @@ import {
   validateLmProposalAgainstProprioception,
   type SensoryProprioceptiveFrame,
 } from './sensoryProprioception';
-import { getDefaultYggdrasilLexicon, type YggdrasilLexicalGraph } from './yggdrasilLexicalGraph';
+import { getDefaultYggdrasilLexicon, toAsciiLower, type YggdrasilLexicalGraph } from './yggdrasilLexicalGraph';
+import {
+  DEFAULT_RECEIPT_RING_CAP,
+  deriveWriteBoundarySourceFamilyId,
+  sanitizeCreditKey,
+  type CollocationRing,
+  type CreditActorKind,
+  type LexicalReceiptRing,
+  type ProvisionalQuarantineTracker,
+} from './lexicalCreditLedger';
 import {
   planSleepConsolidationGoap,
   recordSleepGoapOutcomes,
@@ -218,7 +227,8 @@ export type SleepJobKind =
   | 'revise_confidence'
   | 'discover_and_settle_tbd'
   | 'merge_duplicates'
-  | 'compact_and_seal';
+  | 'compact_and_seal'
+  | 'consolidate_lexicon';
 
 export interface SleepImmuneCheckInput {
   action:
@@ -532,6 +542,39 @@ export interface SleepCycleStepInput {
   echoCooling?: EchoStateReservoir;
   /** Per-organ kill-switch overrides (default all promoted organs ON). */
   organToggles?: Partial<PantheonOrganToggles>;
+  /** Wave W2 Ring 1 stage-only lexicon sharpening toggle (default true). */
+  enableLexiconConsolidation?: boolean;
+  /** Optional bounded receipt ring replayed during Ring 1 lexicon sharpening (cap 256). */
+  lexicalReceiptRing?: LexicalReceiptRing;
+  /** Optional explicit outcome feed (accepted/edited/rejected) for Ring 1 lexicon sharpening. */
+  lexicalReceiptOutcomes?: ReadonlyArray<{
+    readonly receiptId?: number;
+    readonly nodeId: string;
+    readonly containerId?: string;
+    readonly focusTerm?: string;
+    readonly outcome: 'accepted' | 'edited' | 'rejected';
+    readonly actorKind?: CreditActorKind;
+    readonly modelOrAuthorTag?: string;
+    readonly humanApproved?: boolean;
+  }>;
+  /** Optional container-partitioned collocation ring updated on accepted receipts. */
+  collocationRing?: CollocationRing;
+  /** Optional anti-DoS quarantine tracker updated on edited/rejected outcomes. */
+  quarantineTracker?: ProvisionalQuarantineTracker;
+  /** Prune unreferenced expired synthetic stubs with zero incoming receipts (default true when consolidation runs). */
+  pruneExpiredLexicalStubs?: boolean;
+}
+
+export interface SleepLexiconConsolidationReport {
+  readonly enabled: boolean;
+  readonly receiptsReplayed: number;
+  readonly collocationsBoosted: number;
+  readonly scarsRecorded: number;
+  readonly contestedIds: string[];
+  readonly stagedPromotionIds: string[];
+  readonly prunedStubIds: string[];
+  readonly skippedReceiptProtectedStubIds: string[];
+  readonly replayDigest: string;
 }
 
 export interface SigFlipRecord {
@@ -672,6 +715,7 @@ export interface SleepCycleStepResult {
     stepped: boolean;
     meanHeatMilli: number | null;
   };
+  lexiconConsolidation?: SleepLexiconConsolidationReport;
   organTelemetry?: {
     toggles: PantheonOrganToggles;
     skollHatiFired: boolean;
@@ -1933,6 +1977,7 @@ function createEmptySummary(): SleepCycleStepSummary {
       discover_and_settle_tbd: 0,
       merge_duplicates: 0,
       compact_and_seal: 0,
+      consolidate_lexicon: 0,
     },
   };
 }
@@ -2671,11 +2716,21 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     incidentLinks,
   });
 
+  const hasLexiconConsolidationWork =
+    input.enableLexiconConsolidation !== false &&
+    Boolean(
+      input.lexicalReceiptRing ||
+        (input.lexicalReceiptOutcomes && input.lexicalReceiptOutcomes.length > 0) ||
+        input.collocationRing ||
+        input.quarantineTracker,
+    );
+
   if (
     !dirtyInfo.fullScan &&
     dirtyInfo.neighborhoodNuids.length === 0 &&
     dirtyInfo.changedLinkIds.length === 0 &&
-    !hasUntriagedWorkingBuffer
+    !hasUntriagedWorkingBuffer &&
+    !hasLexiconConsolidationWork
   ) {
     const idleSchedule = computeAdaptiveSleepSchedule({
       world,
@@ -2785,6 +2840,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     discover_and_settle_tbd: 0,
     merge_duplicates: 0,
     compact_and_seal: 0,
+    consolidate_lexicon: 0,
   };
   const tryApply = (
     p: Omit<SleepProposal, 'applied' | 'blockedByImmune' | 'immuneVerdict'>,
@@ -4928,6 +4984,303 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
   }
 
+  // ── Wave W2 Ring 1: Stage-Only Lexicon Sharpening (cap 256) ──────────────
+  let lexiconConsolidation: SleepLexiconConsolidationReport | undefined;
+  const lexiconConsolidationEnabled = input.enableLexiconConsolidation !== false;
+  if (lexiconConsolidationEnabled && hasLexiconConsolidationWork) {
+    const incomingReceiptNodeIds = new Set<string>();
+    const acceptedOriginsByNode = new Map<string, { origins: Set<string>; hasNonSlm: boolean; humanApproved: boolean }>();
+    let receiptsReplayed = 0;
+    let collocationsBoosted = 0;
+    let scarsRecorded = 0;
+    const digestParts: string[] = [];
+
+    const ringEntries = input.lexicalReceiptRing
+      ? input.lexicalReceiptRing.getAllReceipts().slice(-DEFAULT_RECEIPT_RING_CAP)
+      : [];
+    ringEntries.sort(
+      (a, b) =>
+        compareCodeUnit(a.nodeId, b.nodeId) ||
+        compareCodeUnit(a.containerId, b.containerId) ||
+        a.receiptId - b.receiptId,
+    );
+
+    const isLoopbackFamily = (sf: string): boolean => sf.startsWith('sf:loopback-slm:');
+    const ensureOriginBucket = (nodeId: string) => {
+      let bucket = acceptedOriginsByNode.get(nodeId);
+      if (!bucket) {
+        bucket = { origins: new Set<string>(), hasNonSlm: false, humanApproved: false };
+        acceptedOriginsByNode.set(nodeId, bucket);
+      }
+      return bucket;
+    };
+
+    for (let i = 0; i < ringEntries.length && receiptsReplayed < DEFAULT_RECEIPT_RING_CAP; i += 1) {
+      const r = ringEntries[i];
+      if (!r || r.rolledBack) continue;
+      receiptsReplayed += 1;
+      incomingReceiptNodeIds.add(r.nodeId);
+      digestParts.push(`r:${r.receiptId}:${r.nodeId}:${r.sourceFamilyId}:${r.deltaMilli}:${r.kind}`);
+      if (r.kind === 'reward' || (r.kind === 'weight' && r.deltaMilli > 0)) {
+        const b = ensureOriginBucket(r.nodeId);
+        b.origins.add(r.sourceFamilyId);
+        if (!isLoopbackFamily(r.sourceFamilyId)) b.hasNonSlm = true;
+      }
+    }
+
+    const outcomes = Array.isArray(input.lexicalReceiptOutcomes)
+      ? input.lexicalReceiptOutcomes.slice(0, DEFAULT_RECEIPT_RING_CAP).slice()
+      : [];
+    outcomes.sort(
+      (a, b) =>
+        compareCodeUnit(String(a.nodeId), String(b.nodeId)) ||
+        compareCodeUnit(String(a.containerId ?? ''), String(b.containerId ?? '')) ||
+        compareCodeUnit(String(a.outcome), String(b.outcome)) ||
+        (a.receiptId ?? 0) - (b.receiptId ?? 0),
+    );
+
+    for (let i = 0; i < outcomes.length && receiptsReplayed < DEFAULT_RECEIPT_RING_CAP; i += 1) {
+      const o = outcomes[i];
+      if (!o || !o.nodeId) continue;
+      const nodeId = sanitizeCreditKey(o.nodeId);
+      const containerId = sanitizeCreditKey(o.containerId ?? 'lexicon:default') || 'lexicon:default';
+      const actorKind: CreditActorKind = o.actorKind ?? 'user';
+      const modelTag = sanitizeCreditKey(o.modelOrAuthorTag ?? actorKind) || actorKind;
+      const sf = deriveWriteBoundarySourceFamilyId({ actorKind, containerId, modelOrAuthorTag: modelTag });
+      incomingReceiptNodeIds.add(nodeId);
+      receiptsReplayed += 1;
+      digestParts.push(`o:${o.outcome}:${nodeId}:${containerId}:${sf}:${o.humanApproved ? 1 : 0}`);
+
+      if (o.outcome === 'accepted') {
+        const node = lexicon.peekSynset(nodeId);
+        const lemma = node ? node.lemma : nodeId;
+        const focus = o.focusTerm ? sanitizeCreditKey(o.focusTerm) : lemma;
+        if (input.collocationRing) {
+          input.collocationRing.record(containerId, focus, lemma, 100);
+          collocationsBoosted += 1;
+        }
+        const b = ensureOriginBucket(nodeId);
+        b.origins.add(sf);
+        if (!isLoopbackFamily(sf)) b.hasNonSlm = true;
+        if (o.humanApproved === true) b.humanApproved = true;
+      } else {
+        if (input.lexicalReceiptRing) {
+          input.lexicalReceiptRing.append({
+            nodeId,
+            containerId,
+            actorKind,
+            modelOrAuthorTag: modelTag,
+            deltaMilli: -50,
+            kind: 'scar',
+          });
+        }
+        if (input.quarantineTracker) {
+          input.quarantineTracker.recordFailure({
+            nodeId,
+            actorKind,
+            containerId,
+            modelOrAuthorTag: modelTag,
+            tier: 'shared-provisional',
+          });
+        }
+        scarsRecorded += 1;
+      }
+    }
+
+    // Group synsets by (ascii-lower lemma, pos) to detect conflicting duplicate senses
+    const allSynsets = lexicon.listSynsets().sort((a, b) => compareCodeUnit(a.id, b.id));
+    const groups = new Map<string, typeof allSynsets>();
+    for (let i = 0; i < allSynsets.length; i += 1) {
+      const s = allSynsets[i];
+      if (s.status === 'tbd' || s.id.endsWith('.part')) continue;
+      const gKey = `${toAsciiLower(s.lemma)}::${s.pos}`;
+      let list = groups.get(gKey);
+      if (!list) {
+        list = [];
+        groups.set(gKey, list);
+      }
+      list.push(s);
+    }
+
+    const resolveEffectiveSigAndAncestors = (syn: typeof allSynsets[number]): { sig: string; ancestors: Set<string> } => {
+      const ancestors = new Set<string>();
+      let sig = syn.sig || 'CPT';
+      let curId = syn.hypernymId;
+      const seen = new Set<string>([syn.id]);
+      let guard = 0;
+      while (curId && guard < 12 && !seen.has(curId)) {
+        seen.add(curId);
+        const anc = lexicon.peekSynset(curId);
+        if (!anc) break;
+        const ancLemma = toAsciiLower(anc.lemma);
+        if (anc.hypernymId !== null && ancLemma !== 'entity' && ancLemma !== 'act' && ancLemma !== 'state_property') {
+          ancestors.add(anc.id);
+        }
+        if (sig === 'CPT' && anc.sig && anc.sig !== 'CPT') {
+          sig = anc.sig;
+        }
+        curId = anc.hypernymId;
+        guard += 1;
+      }
+      return { sig, ancestors };
+    };
+
+    const hasSenseConflict = (a: typeof allSynsets[number], b: typeof allSynsets[number]): boolean => {
+      const aAnt = new Set(a.antonyms.map((x) => toAsciiLower(x)));
+      const bAnt = new Set(b.antonyms.map((x) => toAsciiLower(x)));
+      const aMeta = resolveEffectiveSigAndAncestors(a);
+      const bMeta = resolveEffectiveSigAndAncestors(b);
+      for (const x of [a.lemma, ...a.synonyms]) {
+        if (bAnt.has(toAsciiLower(x))) return true;
+      }
+      for (const x of [b.lemma, ...b.synonyms]) {
+        if (aAnt.has(toAsciiLower(x))) return true;
+      }
+      if (a.hypernymId && bAnt.has(toAsciiLower(a.hypernymId))) return true;
+      if (b.hypernymId && aAnt.has(toAsciiLower(b.hypernymId))) return true;
+      if (aMeta.sig !== 'CPT' && bMeta.sig !== 'CPT' && aMeta.sig !== bMeta.sig) {
+        let sharesAncestor = false;
+        for (const ancId of aMeta.ancestors) {
+          if (bMeta.ancestors.has(ancId)) {
+            sharesAncestor = true;
+            break;
+          }
+        }
+        if (!sharesAncestor) return true;
+      }
+      return false;
+    };
+
+    const contestedSet = new Set<string>();
+    const contestedUpdates: typeof allSynsets = [];
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < group.length; j += 1) {
+          const a = group[i];
+          const b = group[j];
+          if (!hasSenseConflict(a, b)) continue;
+          if (a.status !== 'seed' && a.status !== 'contested') {
+            contestedSet.add(a.id);
+            contestedUpdates.push({ ...a, status: 'contested' });
+          } else if (a.status === 'contested') {
+            contestedSet.add(a.id);
+          }
+          if (b.status !== 'seed' && b.status !== 'contested') {
+            contestedSet.add(b.id);
+            contestedUpdates.push({ ...b, status: 'contested' });
+          } else if (b.status === 'contested') {
+            contestedSet.add(b.id);
+          }
+        }
+      }
+    }
+    if (contestedUpdates.length > 0 && !input.learningFrozen) {
+      lexicon.registerSynsetOverlay(contestedUpdates, { overwriteExisting: true });
+    }
+    const contestedIds = Array.from(contestedSet).sort(compareCodeUnit);
+    for (let i = 0; i < contestedIds.length; i += 1) {
+      const cid = contestedIds[i];
+      proposals.push({
+        id: `lex-contested:${cid}`,
+        job: 'consolidate_lexicon',
+        confidenceMilli: 500,
+        summary: `Quarantine conflicting duplicate sense "${cid}" as contested (both candidates preserved)`,
+        safeToAutoApply: false,
+        applied: false,
+        blockedByImmune: false,
+        immuneVerdict: { allowed: true, severity: 'warn', reasons: ['Conflicting duplicate sense'] },
+        detail: { shadowBlock: true, synsetId: cid, nextStatus: 'contested' },
+      });
+    }
+
+    // Stage provisional -> verified promotions strictly behind shadowBlock: true (never auto-mutate to verified)
+    const stagedPromotionIds: string[] = [];
+    const sortedProvisional = allSynsets
+      .filter((s) => s.status === 'provisional' && !contestedSet.has(s.id))
+      .sort((a, b) => compareCodeUnit(a.id, b.id));
+    for (let i = 0; i < sortedProvisional.length; i += 1) {
+      const s = sortedProvisional[i];
+      const bucket = acceptedOriginsByNode.get(s.id);
+      if (!bucket) continue;
+      // Also credit non-SLM write-boundary origin embedded in tags if present
+      const qStatus = input.quarantineTracker?.getStatus(s.id);
+      if (qStatus?.quarantined) continue;
+      const distinctOriginCount = bucket.origins.size;
+      const eligible =
+        bucket.humanApproved ||
+        (distinctOriginCount >= 2 && bucket.hasNonSlm);
+      if (!eligible) continue;
+      stagedPromotionIds.push(s.id);
+      proposals.push({
+        id: `lex-promote:${s.id}`,
+        job: 'consolidate_lexicon',
+        confidenceMilli: Math.min(950, 700 + distinctOriginCount * 75),
+        summary: `Stage provisional -> verified promotion for "${s.id}" (origins=${distinctOriginCount}, humanApproved=${bucket.humanApproved})`,
+        safeToAutoApply: false,
+        applied: false,
+        blockedByImmune: false,
+        immuneVerdict: { allowed: true, severity: 'ok', reasons: [] },
+        detail: {
+          shadowBlock: true,
+          synsetId: s.id,
+          fromStatus: 'provisional',
+          toStatus: 'verified',
+          distinctOriginCount,
+          hasNonSlmOrigin: bucket.hasNonSlm,
+          humanApproved: bucket.humanApproved,
+        },
+      });
+    }
+
+    // Prune synthetic stubs only when unreferenced by incoming receipts
+    const skippedReceiptProtectedStubIds: string[] = [];
+    let prunedStubIds: string[] = [];
+    if (input.pruneExpiredLexicalStubs !== false && !input.learningFrozen) {
+      for (let i = 0; i < allSynsets.length; i += 1) {
+        const s = allSynsets[i];
+        const isSynthetic =
+          (s.id.endsWith('.part') && (s.status === 'tbd' || /^Component\/phase of\b/i.test(s.gloss))) ||
+          (s.tags.includes('auto-hypernym') && /^Taxonomic category containing\b/i.test(s.gloss));
+        if (isSynthetic && incomingReceiptNodeIds.has(s.id)) {
+          skippedReceiptProtectedStubIds.push(s.id);
+        }
+      }
+      skippedReceiptProtectedStubIds.sort(compareCodeUnit);
+      prunedStubIds = lexicon.pruneSyntheticStubs({ protectedIds: incomingReceiptNodeIds }).removedIds.sort(compareCodeUnit);
+    }
+
+    digestParts.push(
+      `c=${contestedIds.join(',')}`,
+      `p=${stagedPromotionIds.join(',')}`,
+      `rm=${prunedStubIds.join(',')}`,
+      `keep=${skippedReceiptProtectedStubIds.join(',')}`,
+    );
+    lexiconConsolidation = {
+      enabled: true,
+      receiptsReplayed,
+      collocationsBoosted,
+      scarsRecorded,
+      contestedIds,
+      stagedPromotionIds,
+      prunedStubIds,
+      skippedReceiptProtectedStubIds,
+      replayDigest: computeDualLaneDigestHex(digestParts.join('|')),
+    };
+  } else if (!lexiconConsolidationEnabled) {
+    lexiconConsolidation = {
+      enabled: false,
+      receiptsReplayed: 0,
+      collocationsBoosted: 0,
+      scarsRecorded: 0,
+      contestedIds: [],
+      stagedPromotionIds: [],
+      prunedStubIds: [],
+      skippedReceiptProtectedStubIds: [],
+      replayDigest: computeDualLaneDigestHex('lexicon-consolidation:disabled'),
+    };
+  }
+
   const finalized = finalizeReceiptAndQueue({
     bufferDropped: workingBufferDropped,
     proposalsList: proposals,
@@ -4943,6 +5296,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       appliedCount > 0 ||
       summary.workingBufferStaged > 0 ||
       workingBufferDropped > 0 ||
+      (lexiconConsolidation !== undefined &&
+        (lexiconConsolidation.contestedIds.length > 0 ||
+          lexiconConsolidation.stagedPromotionIds.length > 0 ||
+          lexiconConsolidation.prunedStubIds.length > 0 ||
+          lexiconConsolidation.collocationsBoosted > 0 ||
+          lexiconConsolidation.scarsRecorded > 0)) ||
       (cortexSummary !== undefined && (cortexSummary.fitNotesCount > 0 || cortexSummary.hebbUpdatedCount > 0)),
     appliedCount,
     stagedCount,
@@ -4959,6 +5318,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ...(cortexSummary ? { cortexSummary } : {}),
     ...(templateMiningResult ? { templateMining: templateMiningResult } : {}),
     ...(stepBehavioralDecision ? { behavioralDecision: stepBehavioralDecision } : {}),
+    ...(lexiconConsolidation ? { lexiconConsolidation } : {}),
     niflheimCooling: {
       active: Boolean(organToggles.niflheim && input.echoCooling),
       stepped: niflheimStepped,

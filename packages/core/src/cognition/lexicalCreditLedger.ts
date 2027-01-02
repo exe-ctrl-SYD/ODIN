@@ -378,6 +378,14 @@ export class LexicalReceiptRing {
     return this.computeWeightByIds(cId, nId, initialBaselineMilli);
   }
 
+  public getAllReceipts(): LexicalReceiptEntry[] {
+    const out: LexicalReceiptEntry[] = [];
+    for (let i = 0; i < this.slots.length; i += 1) {
+      out.push(this.toPublicEntry(this.slots[i]));
+    }
+    return out;
+  }
+
   public getContainerReceipts(containerId: string): LexicalReceiptEntry[] {
     const cId = this.peekKeyId(containerId);
     if (cId === undefined) return [];
