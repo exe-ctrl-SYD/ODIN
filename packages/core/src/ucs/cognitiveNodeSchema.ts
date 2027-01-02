@@ -349,7 +349,7 @@ export interface CognitiveNodeFacets {
     preconditions?: string[];
     effects?: string[];
     contextCueTags: string[];
-    status: 'seed' | 'tbd' | 'authored' | 'provisional' | 'verified';
+    status: 'seed' | 'tbd' | 'authored' | 'provisional' | 'verified' | 'contested';
   };
   engineering?: {
     publicApi?: unknown;

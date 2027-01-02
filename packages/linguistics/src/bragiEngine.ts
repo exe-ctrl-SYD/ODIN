@@ -3,7 +3,9 @@
 
 import {
   ALL_NINE_LEXICAL_POS,
+  MAX_CREDIT_KEY_CHARS,
   compareCodeUnit,
+  deriveWriteBoundarySourceFamilyId,
   getCategoryForSig,
   getDefaultYggdrasilLexicon,
   normalizeLexicalPos,
@@ -11,9 +13,12 @@ import {
   openStream,
   parseLoreContext,
   quantizeToMilliInt,
+  sanitizeCreditKey,
   toAsciiLower,
+  type CreditActorKind,
   type EvidencePacket,
   type LexicalPos,
+  type LexicalReceiptEntry,
   type LexicalRegister,
   type LexicalSynsetNode,
   type ScoredSlotCandidate,
@@ -844,6 +849,9 @@ export interface ScoredSentenceInput {
   includeContrast?: boolean;
   maxClauses?: number;
   register?: LexicalRegister;
+  containerId?: string;
+  actorKind?: CreditActorKind;
+  modelOrAuthorTag?: string;
   lexicon?: YggdrasilLexicalGraph;
 }
 
@@ -851,6 +859,7 @@ export interface ScoredSlotDecision {
   slot: string;
   pos: LexicalPos;
   chosen: string;
+  synsetId?: string;
   score: number;
   source: 'canon-fact' | 'yggdrasil-scored' | 'grammar-agreement';
   topAlternatives: Array<{ lemma: string; score: number }>;
@@ -864,6 +873,7 @@ export interface ScoredSentenceResult {
   slotDecisions: ScoredSlotDecision[];
   affinityEvidence: Array<{ token: string; sig: string; weight: number }>;
   skippedTbdIds: string[];
+  pendingReceipts?: LexicalReceiptEntry[];
 }
 
 export const SCORED_SENTENCE_THRESHOLDS_MILLI = {
@@ -883,7 +893,7 @@ function chooseDeterministicallyFromScored(
   seed: string | number,
   slotName: string,
   fallback: string,
-): { chosen: string; score: number; topAlternatives: Array<{ lemma: string; score: number }>; usedFallback: boolean } {
+): { chosen: string; synsetId?: string; score: number; topAlternatives: Array<{ lemma: string; score: number }>; usedFallback: boolean } {
   const viable = candidates.filter((c) => c.score > 0);
   if (viable.length === 0) {
     return { chosen: fallback, score: 0, topAlternatives: [], usedFallback: true };
@@ -899,6 +909,7 @@ function chooseDeterministicallyFromScored(
   const picked = nearTop[idx] ?? nearTop[0];
   return {
     chosen: picked.lemma,
+    synsetId: picked.synsetId,
     score: picked.score,
     topAlternatives: viable.slice(0, 4).map((c) => ({ lemma: c.lemma, score: c.score })),
     usedFallback: false,
@@ -984,9 +995,18 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     score: number,
     source: ScoredSlotDecision['source'],
     topAlternatives: Array<{ lemma: string; score: number }> = [],
+    synsetId?: string,
   ) => {
     posUsed.add(pos);
-    slotDecisions.push({ slot, pos, chosen, score, source, topAlternatives });
+    slotDecisions.push({
+      slot,
+      pos,
+      chosen,
+      ...(synsetId ? { synsetId } : {}),
+      score,
+      source,
+      topAlternatives,
+    });
   };
 
   const focusLemma = focusProfile?.lemma ?? rawFocus.toLowerCase();
@@ -1015,7 +1035,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       ? pickedAdj.chosen
       : '';
   if (adjWord) {
-    recordDecision('lead_adj', 'ADJ', adjWord, pickedAdj.score, 'yggdrasil-scored', pickedAdj.topAlternatives);
+    recordDecision('lead_adj', 'ADJ', adjWord, pickedAdj.score, 'yggdrasil-scored', pickedAdj.topAlternatives, pickedAdj.synsetId);
   }
 
   // 2. Grammatical DET agreement (phonetic "a"/"an" selection)
@@ -1195,6 +1215,32 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     }
   }
 
+  const receiptContainerId = sanitizeCreditKey(input.containerId ?? 'lexicon:bragi', MAX_CREDIT_KEY_CHARS) || 'lexicon:bragi';
+  const receiptActorKind: CreditActorKind = input.actorKind ?? 'system';
+  const receiptModelTag = sanitizeCreditKey(input.modelOrAuthorTag ?? 'bragi-scored', MAX_CREDIT_KEY_CHARS) || 'bragi-scored';
+  const receiptSourceFamilyId = deriveWriteBoundarySourceFamilyId({
+    actorKind: receiptActorKind,
+    containerId: receiptContainerId,
+    modelOrAuthorTag: receiptModelTag,
+  });
+  const pendingReceipts: LexicalReceiptEntry[] = [];
+  let nextPendingReceiptId = 1;
+  for (let i = 0; i < slotDecisions.length; i += 1) {
+    const d = slotDecisions[i];
+    if (d.source !== 'yggdrasil-scored') continue;
+    const nodeId = sanitizeCreditKey(d.synsetId ?? d.chosen, MAX_CREDIT_KEY_CHARS);
+    if (!nodeId) continue;
+    pendingReceipts.push({
+      receiptId: nextPendingReceiptId++,
+      nodeId,
+      containerId: receiptContainerId,
+      sourceFamilyId: receiptSourceFamilyId,
+      deltaMilli: quantizeToMilliInt(d.score),
+      kind: 'weight',
+      rolledBack: false,
+    });
+  }
+
   return {
     text: clauses.join(' '),
     clauses,
@@ -1203,6 +1249,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     slotDecisions,
     affinityEvidence,
     skippedTbdIds: lexicon.collectSkippedTbdIds(MAX_BRAGI_SKIPPED_TBD_IDS),
+    ...(pendingReceipts.length > 0 ? { pendingReceipts } : {}),
   };
 }
 
