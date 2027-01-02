@@ -1437,7 +1437,7 @@ export function resolvePronounCoreferences(
         const lastWord = candidate.split(/\s+/).pop()?.toLowerCase() ?? '';
         const firstWord = candidate.split(/\s+/)[0]?.toLowerCase() ?? '';
         const lexProf = lexicon.lookupWordProfile(lastWord, { contextText: sent });
-        const clsSig = classifyEntitySig({ title: candidate, body: sent }).sig;
+        const clsSig = classifyEntitySig({ title: candidate, body: sent, lexicon }).sig;
         const isAnim =
           HONORIFIC_PREFIXES.has(firstWord) ||
           ACADEMIC_CIVIL_HONORIFICS.has(firstWord.replace(/\.$/, '')) ||
@@ -1630,7 +1630,7 @@ function isSalientEntityPhrase(
 
   const words = clean.split(/\s+/);
   if (words.length === 1 && GENERIC_NON_ENTITY_SINGLE_WORDS.has(words[0].toLowerCase())) return false;
-  const closedGrammar = getClosedClassGrammar();
+  const closedGrammar = getClosedClassGrammar(options?.lexicon);
   if (isDanglingOrVerbFragment(words, closedGrammar)) return false;
 
   // Reject phrases whose trailing token is a known conjugated verb, bare finite verb, adverb, preposition, or conjunction
@@ -2074,9 +2074,9 @@ export function extractSubjectVerbObjectTriples(
         !CREDIT_BOILERPLATE_RE.test(phrase)
       );
     };
-    const subjectOk = isSalientEntityPhrase(subj) || concreteOk(subj) || (isClosedRelation && isCopulaComplement(subj));
+    const subjectOk = isSalientEntityPhrase(subj, { lexicon }) || concreteOk(subj) || (isClosedRelation && isCopulaComplement(subj));
     const objectOk =
-      isSalientEntityPhrase(obj) ||
+      isSalientEntityPhrase(obj, { lexicon }) ||
       concreteOk(obj) ||
       KINSHIP_HEADS.has(obj.toLowerCase()) ||
       ((t.predicate === 'is_a' || isClosedRelation) && isCopulaComplement(obj));
@@ -2228,7 +2228,7 @@ export function extractSubjectVerbObjectTriples(
         }
         // If subject contains an interior PP modifier like "The valve in the vein", prefer the full phrase if salient, else head noun
         const fullSubj = tokens.slice(subjStart, subjEnd + 1).map((t) => t.text).join(' ');
-        if (isSalientEntityPhrase(fullSubj)) {
+        if (isSalientEntityPhrase(fullSubj, { lexicon })) {
           subjectText = fullSubj;
         } else {
           let headStart = subjEnd;
@@ -2432,17 +2432,18 @@ export function inferNounChunkSig(
   const lexicon = options?.lexicon ?? (domainPack === 'blank' ? undefined : getDefaultYggdrasilLexicon());
 
   if (domainPack === 'blank') {
-    if (looksLikeIngestPerson(chunkText, { domainPack })) return 'PER';
+    if (looksLikeIngestPerson(chunkText, { domainPack, lexicon })) return 'PER';
     return 'CPT';
   }
 
   if (domainPack === 'science') {
-    if (looksLikeIngestPerson(chunkText, { domainPack })) return 'PER';
+    if (looksLikeIngestPerson(chunkText, { domainPack, lexicon })) return 'PER';
     const classified = classifyEntitySig({
       title: chunkText,
       body: chunkText,
       domainPack: 'science',
       lexicalConceptMode: true,
+      ...(lexicon ? { lexicon } : {}),
     });
     return classified.sig || 'CPT';
   }
@@ -2464,23 +2465,24 @@ export function inferNounChunkSig(
     return 'CHA';
   }
   if (FACTION_HEAD_NOUNS.has(headLower) || /\b(?:order|clan|synod|guild|council|house|ministry|legion)\b/i.test(chunkText)) return 'FAC';
-  if (LOCATION_HEAD_NOUNS.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack })) return 'LOC';
+  if (LOCATION_HEAD_NOUNS.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack, lexicon })) return 'LOC';
   if (ARTIFACT_HEAD_NOUNS.has(headLower)) return 'ITM';
   if (CREATURE_HEAD_NOUNS.has(headLower)) return 'BEI';
 
   if (prepBefore && ['in', 'at', 'inside', 'into', 'across', 'through', 'towards', 'near', 'beneath'].includes(prepBefore)) {
-    if (/^[A-Z]/.test(words[0]) && !TEMPORAL_NOUN_SKIP.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack })) {
+    if (/^[A-Z]/.test(words[0]) && !TEMPORAL_NOUN_SKIP.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack, lexicon })) {
       return 'LOC';
     }
   }
   if (prepBefore && ['with', 'using', 'wielding'].includes(prepBefore)) {
-    if (!looksLikeIngestPerson(chunkText, { domainPack })) return 'ITM';
+    if (!looksLikeIngestPerson(chunkText, { domainPack, lexicon })) return 'ITM';
   }
 
   const classified = classifyEntitySig({
     title: chunkText,
     body: chunkText,
     ...(domainPack ? { domainPack } : {}),
+    ...(lexicon ? { lexicon } : {}),
   });
   return classified.sig || 'CPT';
 }
@@ -2540,7 +2542,7 @@ export function extractNounChunks(
           const fullWords = [...modifiers, ...nouns.map(n => n.text)];
           const phraseText = fullWords.join(' ').trim();
 
-          if (isSalientEntityPhrase(phraseText)) {
+          if (isSalientEntityPhrase(phraseText, { lexicon: options?.lexicon })) {
             const key = phraseText.toLowerCase();
             const existing = chunkMap.get(key);
             if (existing) {
@@ -2851,6 +2853,7 @@ export function extractTaxonomicAssertions(
       tags: [hypernym],
       body: sent,
       pos: 'NOUN',
+      lexicon,
     });
     const inferredSig =
       affinityScores[0] && affinityScores[0].score > 0.35 && (cls.sig === 'LOR' || cls.sig === 'CPT')
@@ -2992,7 +2995,10 @@ const SHORT_SCIENCE_ALLOWLIST = new Set([
   'sa', 'av', 'ph', 'o2', 'co2', 'h2o', 'b1', 'b2', 'b6', 'b12', 'ig', 'atp', 'adp', 'dna', 'rna', 'cns', 'pns',
 ]);
 
-export function isJunkEntityName(name: string): boolean {
+export function isJunkEntityName(
+  name: string,
+  options?: { readonly lexicon?: YggdrasilLexicalGraph },
+): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(cleanEntityPhrase(name)) || name);
   if (!clean || clean.length > 50) return true;
   const lower = clean.toLowerCase();
@@ -3047,9 +3053,9 @@ export function isJunkEntityName(name: string): boolean {
     longTokens += 1;
   }
   if (longTokens === 0) return true;
-  const closedGrammar = getClosedClassGrammar();
+  const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
+  const closedGrammar = getClosedClassGrammar(lexicon);
   if (isDanglingOrVerbFragment(words, closedGrammar)) return true;
-  const lexicon = getDefaultYggdrasilLexicon();
   const finite = words.some((word, idx) => {
     const token = word.toLowerCase().replace(/[^a-z]/g, '');
     if (!token || token.length < 3) return false;
@@ -3100,9 +3106,12 @@ export function isJunkEntityName(name: string): boolean {
   return false;
 }
 
-function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackId } = {}): boolean {
+function looksLikeIngestPerson(
+  name: string,
+  options: { domainPack?: DomainPackId; lexicon?: YggdrasilLexicalGraph } = {},
+): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(name) || name);
-  if (!clean || isJunkEntityName(clean)) return false;
+  if (!clean || isJunkEntityName(clean, options.lexicon ? { lexicon: options.lexicon } : undefined)) return false;
   if (isLatinAnatomicalBinomial(clean)) return false;
   const words = clean.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
   if (words.length < 2) return false;
@@ -3150,10 +3159,13 @@ function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackI
   return true;
 }
 
-function looksLikeBareSurname(name: string): boolean {
+function looksLikeBareSurname(
+  name: string,
+  options: { lexicon?: YggdrasilLexicalGraph } = {},
+): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(name) || name);
   if (!clean || clean.includes(' ')) return false;
-  if (isJunkEntityName(clean)) return false;
+  if (isJunkEntityName(clean, options.lexicon ? { lexicon: options.lexicon } : undefined)) return false;
   const low = clean.toLowerCase();
   const singLow = singularizeCommonNounWord(low);
   if (
@@ -3171,8 +3183,9 @@ function looksLikeBareSurname(name: string): boolean {
   }
   if (!startsWithCapital(clean)) return false;
   if (clean.length < 3) return false;
-  const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(low);
-  if (lex && (lex.pos === 'NOUN' || lex.pos === 'ADJ' || (lex.pos === 'VERB' && !getClosedClassGrammar().auxiliaries.has(low)))) return false;
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
+  const lex = lexicon.lookupLemmaAndPos(low);
+  if (lex && (lex.pos === 'NOUN' || lex.pos === 'ADJ' || (lex.pos === 'VERB' && !getClosedClassGrammar(lexicon).auxiliaries.has(low)))) return false;
   return true;
 }
 
@@ -3186,7 +3199,10 @@ function evidenceMentionsRole(name: string, evidence: string): boolean {
   return pattern.test(evidence);
 }
 
-function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId; name?: string } = {}): string | null {
+function sigFromCopula(
+  evidence: string,
+  options: { domainPack?: DomainPackId; name?: string; lexicon?: YggdrasilLexicalGraph } = {},
+): string | null {
   let match: RegExpMatchArray | null = null;
   if (options.name) {
     const escaped = options.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -3206,6 +3222,7 @@ function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId; n
     lexicalConceptMode: true,
     body: '',
     ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+    ...(options.lexicon ? { lexicon: options.lexicon } : {}),
   });
   if (cls.sig !== 'CPT' && cls.sig !== 'LOR' && cls.confidence >= 0.8) return cls.sig;
   return null;
@@ -3401,11 +3418,17 @@ const PLACE_FAC_SUFFIX_RE = /\b(?:hall|hotel|chapel|church|cathedral|university|
 export function chooseIngestSig(
   name: string,
   evidence = '',
-  options: { domainPack?: DomainPackId; verbRoles?: readonly EntityVerbRole[]; priorSig?: string } = {},
+  options: {
+    domainPack?: DomainPackId;
+    verbRoles?: readonly EntityVerbRole[];
+    priorSig?: string;
+    lexicon?: YggdrasilLexicalGraph;
+  } = {},
 ): string {
   const domainPack = options.domainPack;
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   if (domainPack === 'blank') {
-    return looksLikeIngestPerson(name, { domainPack }) ? 'PER' : 'CPT';
+    return looksLikeIngestPerson(name, { domainPack, lexicon }) ? 'PER' : 'CPT';
   }
   const cleanTrim = String(name ?? '').trim();
   const possMatch = cleanTrim.match(/^.+?['’]s\s+(.+)$/i);
@@ -3420,13 +3443,14 @@ export function chooseIngestSig(
       body: evidence,
       domainPack: 'science',
       lexicalConceptMode: true,
+      lexicon,
     });
     if (scienceCls.sig && scienceCls.sig !== 'CPT' && scienceCls.sig !== 'LOR' && scienceCls.confidence >= 0.72) {
       return scienceCls.sig;
     }
-    const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name }) : null;
+    const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name, lexicon }) : null;
     if (fromDefinition) return fromDefinition;
-    const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(name, { contextText: name });
+    const taxon = lexicon.resolveInheritedSigAndTags(name, { contextText: name });
     if (taxon?.sig && taxon.sig !== 'CPT' && taxon.sig !== 'LOR' && !isSpuriousYggdrasilMatch(name, taxon.sig, evidence, domainPack)) {
       return taxon.sig;
     }
@@ -3437,11 +3461,11 @@ export function chooseIngestSig(
     if (STRICT_PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
     if (STRICT_PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(effectiveTitle)) return 'FAC';
   }
-  if (!possMatch && (looksLikeIngestPerson(effectiveTitle, { domainPack }) || (looksLikeBareSurname(effectiveTitle) && evidenceMentionsRole(effectiveTitle, evidence)))) {
+  if (!possMatch && (looksLikeIngestPerson(effectiveTitle, { domainPack, lexicon }) || (looksLikeBareSurname(effectiveTitle, { lexicon }) && evidenceMentionsRole(effectiveTitle, evidence)))) {
     return 'PER';
   }
 
-  const verbRoles = options.verbRoles ?? (evidence ? extractEntityVerbRoles(evidence, cleanTrim) : []);
+  const verbRoles = options.verbRoles ?? (evidence ? extractEntityVerbRoles(evidence, cleanTrim, { lexicon }) : []);
   const hasStrongSettlementTitle =
     !possMatch &&
     (STRONG_SETTLEMENT_PREFIX_RE.test(effectiveTitle) ||
@@ -3465,7 +3489,7 @@ export function chooseIngestSig(
     (effectiveTokens.length === 1 &&
       startsWithCapital(effectiveTitle) &&
       !SINGLE_WORD_PLACE_SHAPE_RE.test(headLow) &&
-      !getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle })?.sig);
+      !lexicon.resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle })?.sig);
 
   const verbVote = evaluateVerbRolesForSig(effectiveTitle, verbRoles, {
     domainPack,
@@ -3495,7 +3519,7 @@ export function chooseIngestSig(
     if (PLACE_FAC_SUFFIX_RE.test(lastTok)) return 'FAC';
   }
 
-  const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle });
+  const taxon = lexicon.resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle });
   if (
     taxon?.sig &&
     taxon.sig !== 'CPT' &&
@@ -3509,6 +3533,7 @@ export function chooseIngestSig(
     lexicalConceptMode: true,
     body: '',
     ...(domainPack ? { domainPack } : {}),
+    lexicon,
   });
   if (titleCls.sig !== 'CPT' && titleCls.sig !== 'LOR' && titleCls.confidence >= 0.8) {
     return titleCls.sig;
@@ -3516,7 +3541,7 @@ export function chooseIngestSig(
   if (verbVote.voteSig) {
     return verbVote.voteSig;
   }
-  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name: effectiveTitle }) : null;
+  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name: effectiveTitle, lexicon }) : null;
   if (fromDefinition) return fromDefinition;
   if (options.priorSig && options.priorSig !== 'CPT') {
     return options.priorSig;
@@ -3606,18 +3631,26 @@ function mentionsOutsideCitations(
   return hits === 0;
 }
 
-function applyIngestSig(entity: SagaExtractedEntity, options: { domainPack?: DomainPackId } = {}): void {
+function applyIngestSig(
+  entity: SagaExtractedEntity,
+  options: { domainPack?: DomainPackId; lexicon?: YggdrasilLexicalGraph } = {},
+): void {
   const evidence = (entity.evidenceSentences ?? []).find((sentence) => evidenceIsUseful(sentence, entity.name))
     ?? entity.evidenceSentences?.[0]
     ?? '';
   const domainPack = options.domainPack;
+  const lexicon = options.lexicon;
   const verbRoles: EntityVerbRole[] = [];
   if (domainPack !== 'science' && domainPack !== 'blank') {
     for (const s of entity.evidenceSentences ?? []) {
-      verbRoles.push(...extractEntityVerbRoles(s, entity.name));
+      verbRoles.push(...extractEntityVerbRoles(s, entity.name, lexicon ? { lexicon } : undefined));
     }
   }
-  const sig = chooseIngestSig(entity.name, evidence, { domainPack, verbRoles });
+  const sig = chooseIngestSig(entity.name, evidence, {
+    domainPack,
+    verbRoles,
+    ...(lexicon ? { lexicon } : {}),
+  });
   const meta = SIG_LOOKUP.get(sig) || SIG_LOOKUP.get('CPT');
   if (!meta) return;
   const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
@@ -3637,12 +3670,18 @@ function finalizeIngestGraph(
   entities: SagaExtractedEntity[],
   triples: SagaSVOTriple[],
   proseText = '',
-  options: { surname?: boolean; proseLower?: string; domainPack?: DomainPackId } = {},
+  options: {
+    surname?: boolean;
+    proseLower?: string;
+    domainPack?: DomainPackId;
+    lexicon?: YggdrasilLexicalGraph;
+  } = {},
 ): { entities: SagaExtractedEntity[]; svoTriples: SagaSVOTriple[] } {
+  const lexOpt = options.lexicon ? { lexicon: options.lexicon } : undefined;
   const ranges = proseText ? citationRanges(proseText) : [];
   const proseLower = options.proseLower ?? (ranges.length > 0 ? proseText.toLowerCase() : '');
   const preliminary = entities.filter((entity) => {
-    if (!entity?.name || isJunkEntityName(entity.name)) return false;
+    if (!entity?.name || isJunkEntityName(entity.name, lexOpt)) return false;
     if (ranges.length > 0 && !entity.name.includes(' ') && !mentionsOutsideCitations(proseText, entity.name, ranges, proseLower)) {
       return false;
     }
@@ -3663,9 +3702,9 @@ function finalizeIngestGraph(
     name: entity.name,
     count: Math.max(1, entity.evidenceSentences?.length ?? 1, entity.actionsPerformed?.length ?? 0),
     personal:
-      looksLikeIngestPerson(entity.name, { domainPack: options.domainPack }) ||
-      looksLikeBareSurname(entity.name) ||
-      looksLikeBareSurname(stripTrailingPossessive(entity.name) || entity.name),
+      looksLikeIngestPerson(entity.name, { domainPack: options.domainPack, ...(lexOpt ?? {}) }) ||
+      looksLikeBareSurname(entity.name, lexOpt) ||
+      looksLikeBareSurname(stripTrailingPossessive(entity.name) || entity.name, lexOpt),
     sig: entity.sig,
     neighbours: [
       ...(entity.actionsPerformed ?? []).map((action) => action.target),
@@ -3793,7 +3832,10 @@ function finalizeIngestGraph(
     if (useful.length > 0) {
       entity.evidenceSentences = [...useful.slice(0, 3), ...entity.evidenceSentences.filter((sentence) => !useful.includes(sentence))].slice(0, 4);
     }
-    applyIngestSig(entity, { domainPack: options.domainPack });
+    applyIngestSig(entity, {
+      domainPack: options.domainPack,
+      ...(options.lexicon ? { lexicon: options.lexicon } : {}),
+    });
     if (entity.aliases.length > 0) entity.fields.aliases = entity.aliases.join(' | ');
     const unsure = entity.mergeCandidates.filter((candidate) => candidate.reason !== 'accent-or-case' && candidate.reason !== 'possessive' && candidate.reason !== 'surname-full-name');
     if (unsure.length > 0) {
@@ -3813,7 +3855,7 @@ function finalizeIngestGraph(
     const subject = stripTrailingPossessive(cleanEntityPhrase(triple.subject)) || triple.subject;
     const object = stripTrailingPossessive(cleanEntityPhrase(triple.object)) || triple.object;
     if (!subject || !object) return false;
-    if (isJunkEntityName(subject) || isJunkEntityName(object)) return false;
+    if (isJunkEntityName(subject, lexOpt) || isJunkEntityName(object, lexOpt)) return false;
     if (/^objectives?$/i.test(object) && /^learn/.test(triple.predicate)) return false;
     if (isStandaloneHeading(triple.sentence) || isFurnitureLine(triple.sentence)) return false;
     if (entityIdentityKey(subject) === entityIdentityKey(object)) return false;
@@ -3888,7 +3930,10 @@ function promoteCoreHeadNouns(
   const initialEntities = [...entities];
   for (const entity of initialEntities) {
     if (
-      looksLikeIngestPerson(entity.name, { domainPack: options.domainPack }) ||
+      looksLikeIngestPerson(entity.name, {
+        domainPack: options.domainPack,
+        ...(options.lexicon ? { lexicon: options.lexicon } : {}),
+      }) ||
       entity.sig === 'PER' ||
       entity.sig === 'CHA' ||
       entity.sig === 'NPC'
@@ -3920,7 +3965,7 @@ function promoteCoreHeadNouns(
           ? cleanTok
           : `${literal.charAt(0).toUpperCase()}${literal.slice(1)}`;
       const promotedKey = entityIdentityKey(promotedName);
-      if (!promotedKey || existingExactKeys.has(promotedKey) || isJunkEntityName(promotedName)) continue;
+      if (!promotedKey || existingExactKeys.has(promotedKey) || isJunkEntityName(promotedName, options.lexicon ? { lexicon: options.lexicon } : undefined)) continue;
 
       const evidenceSentences: string[] = [];
       for (const s of sentences) {
@@ -3969,7 +4014,10 @@ function promoteCoreHeadNouns(
         spanEnd: located.end,
         status: 'provisional',
       };
-      applyIngestSig(promoted, { domainPack: options.domainPack });
+      applyIngestSig(promoted, {
+        domainPack: options.domainPack,
+        ...(options.lexicon ? { lexicon: options.lexicon } : {}),
+      });
       existingExactKeys.add(promotedKey);
       entities.push(promoted);
     }
@@ -4097,7 +4145,7 @@ export function analyzeProseWithSaga(
 
   const ensureCandidate = (rawName: string, hintSig?: string, contextHint?: string) => {
     const clean = cleanEntityPhrase(rawName);
-    if (!clean || !isSalientEntityPhrase(clean)) return null;
+    if (!clean || !isSalientEntityPhrase(clean, { lexicon: effectiveLexicon })) return null;
     const bare = clean;
     const bareKey = foldEntityName(bare);
     if (!bareKey) return null;
@@ -4189,7 +4237,7 @@ export function analyzeProseWithSaga(
 
   for (const q of quotations) {
     const speakerSig = options.domainPack === 'science'
-      ? (looksLikeIngestPerson(q.speaker, { domainPack: 'science' }) ? 'PER' : undefined)
+      ? (looksLikeIngestPerson(q.speaker, { domainPack: 'science', lexicon: effectiveLexicon }) ? 'PER' : undefined)
       : 'CHA';
     const qCand = ensureCandidate(q.speaker, speakerSig);
     if (qCand) {
@@ -4254,12 +4302,17 @@ export function analyzeProseWithSaga(
       lexicalConceptMode: true,
       ...(candVerbRoles.length > 0 ? { verbRoles: candVerbRoles } : {}),
       ...(domainPack ? { domainPack } : {}),
+      lexicon: yggLexicon,
     });
 
     // Title and person-shape decide the category. A noisy evidence sentence must not
     // file a person under Calendar or a concept under Culinary.
     const yggTaxon = yggLexicon.resolveInheritedSigAndTags(cand.name, { contextText: cand.name });
-    const chosen = chooseIngestSig(cand.name, evidenceText, { domainPack, verbRoles: candVerbRoles });
+    const chosen = chooseIngestSig(cand.name, evidenceText, {
+      domainPack,
+      verbRoles: candVerbRoles,
+      lexicon: yggLexicon,
+    });
     const finalSig = chosen !== 'CPT'
       ? chosen
       : classification.sig && classification.sig !== 'LOR' && classification.confidence >= (domainPack === 'science' ? 0.72 : 0.8)
@@ -4424,11 +4477,15 @@ export function analyzeProseWithSaga(
       entity.fields.source_end = String(located.end);
     }
   }
-  promoteCoreHeadNouns(entities, sentences, proseText, proseLower, offset, options);
+  promoteCoreHeadNouns(entities, sentences, proseText, proseLower, offset, {
+    ...options,
+    lexicon: effectiveLexicon,
+  });
   const finalized = finalizeIngestGraph(entities, svoTriples, proseText, {
     surname: options.spanOffset === undefined,
     proseLower,
     domainPack: options.domainPack,
+    lexicon: effectiveLexicon,
   });
   const finalContext = [
     `# TEXTACY LINGUISTIC PROSE CONTEXT (Sentences: ${sentences.length} | Triples: ${finalized.svoTriples.length})`,
@@ -5061,6 +5118,7 @@ function* runChunkedProseAnalysis(
   const bookPass = finalizeIngestGraph(Array.from(entityMap.values()), svoTriples, '', {
     surname: true,
     ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+    lexicon: effectiveLexicon,
   });
   const rankedEntities = bookPass.entities
     .sort((a, b) => {

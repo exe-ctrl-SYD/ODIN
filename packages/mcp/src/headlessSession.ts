@@ -72,6 +72,7 @@ import {
   getCategoryForSig,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
+  isDefaultYggdrasilLexiconInitialized,
   isShadowTemplate,
   resetDefaultYggdrasilLexicon,
   stripShadowBoxText,
@@ -1937,11 +1938,13 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           : null;
         if (savedLex && Array.isArray(savedLex.synsets) && savedLex.synsets.length > 0) {
           resetDefaultYggdrasilLexicon(savedLex);
-        } else {
+        } else if (isDefaultYggdrasilLexiconInitialized()) {
           resetDefaultYggdrasilLexicon();
         }
       } catch {
-        resetDefaultYggdrasilLexicon();
+        if (isDefaultYggdrasilLexiconInitialized()) {
+          resetDefaultYggdrasilLexicon();
+        }
       }
       lexiconHydrated = true;
     }

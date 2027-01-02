@@ -12,6 +12,7 @@ import {
   type EvidencePacket,
   type LexicalPos,
   type ScoredSlotCandidate,
+  type YggdrasilLexicalGraph,
   type YggdrasilWordProfile,
 } from '@workspace/core';
 import { analyzeProseWithSaga, type SagaProseAnalysis } from './sagaProseEngine';
@@ -56,10 +57,14 @@ const IRREGULAR_PAST: Record<string, string> = Object.assign(Object.create(null)
   bind: 'bound',
 });
 
-function lookupYggdrasilInflection(word: string, kind: 's' | 'ed' | 'ing'): string | null {
+function lookupYggdrasilInflection(
+  word: string,
+  kind: 's' | 'ed' | 'ing',
+  lexicon?: YggdrasilLexicalGraph,
+): string | null {
   const clean = word.trim().toLowerCase();
   if (!clean) return null;
-  const lex = getDefaultYggdrasilLexicon();
+  const lex = lexicon ?? getDefaultYggdrasilLexicon();
   const hit = lex.disambiguateWordSense(clean, { pos: kind === 's' ? undefined : 'VERB' });
   if (!hit) return null;
   const stemPrefix = hit.lemma.slice(0, Math.min(2, hit.lemma.length));
@@ -110,7 +115,7 @@ function findMatchingCloseBracket(template: string, openIdx: number): number {
   return -1;
 }
 
-const MODIFIERS: Record<string, (input: string) => string> = Object.assign(Object.create(null), {
+const MODIFIERS: Record<string, (input: string, lexicon?: YggdrasilLexicalGraph) => string> = Object.assign(Object.create(null), {
   capitalize(s: string): string {
     return s.length === 0 ? s : s[0].toUpperCase() + s.slice(1);
   },
@@ -128,30 +133,30 @@ const MODIFIERS: Record<string, (input: string) => string> = Object.assign(Objec
     if (!trimmed) return trimmed;
     return `${indefiniteArticleFor(trimmed)} ${trimmed}`;
   },
-  s(s: string): string {
+  s(s: string, lexicon?: YggdrasilLexicalGraph): string {
     const t = s.trim();
     if (!t) return t;
-    const fromLex = lookupYggdrasilInflection(t, 's');
+    const fromLex = lookupYggdrasilInflection(t, 's', lexicon);
     if (fromLex) return fromLex;
     if (/(?:s|sh|ch|x|z)$/i.test(t)) return `${t}es`;
     if (/[^aeiou]y$/i.test(t)) return `${t.slice(0, -1)}ies`;
     return `${t}s`;
   },
-  ed(s: string): string {
+  ed(s: string, lexicon?: YggdrasilLexicalGraph): string {
     const t = s.trim();
     if (!t) return t;
     const low = t.toLowerCase();
     if (Object.prototype.hasOwnProperty.call(IRREGULAR_PAST, low)) return IRREGULAR_PAST[low];
-    const fromLex = lookupYggdrasilInflection(t, 'ed');
+    const fromLex = lookupYggdrasilInflection(t, 'ed', lexicon);
     if (fromLex) return fromLex;
     if (t.endsWith('e')) return `${t}d`;
     if (/[^aeiou]y$/i.test(t)) return `${t.slice(0, -1)}ied`;
     return `${t}ed`;
   },
-  ing(s: string): string {
+  ing(s: string, lexicon?: YggdrasilLexicalGraph): string {
     const t = s.trim();
     if (!t) return t;
-    const fromLex = lookupYggdrasilInflection(t, 'ing');
+    const fromLex = lookupYggdrasilInflection(t, 'ing', lexicon);
     if (fromLex) return fromLex;
     if (t.endsWith('e') && !/(?:ee|ye|oe)$/i.test(t)) return `${t.slice(0, -1)}ing`;
     return `${t}ing`;
@@ -175,12 +180,16 @@ const LEX_POOL_RELATIONS = new Set([
   'inflection', 'inflections',
 ]);
 
-function applyModifiers(value: string, modList: readonly string[]): string {
+function applyModifiers(
+  value: string,
+  modList: readonly string[],
+  lexicon?: YggdrasilLexicalGraph,
+): string {
   let out = value;
   for (const mod of modList) {
     if (!Object.prototype.hasOwnProperty.call(MODIFIERS, mod)) continue;
     const fn = MODIFIERS[mod];
-    if (typeof fn === 'function') out = fn(out);
+    if (typeof fn === 'function') out = fn(out, lexicon);
   }
   return out;
 }
@@ -196,7 +205,9 @@ export function expandBragiGrammar(
   originRule = 'origin',
   seed: string | number = 42,
   initialBindings: Record<string, string> = {},
+  options?: { readonly lexicon?: YggdrasilLexicalGraph },
 ): BragiExpansionResult {
+  const injectedLexicon = options?.lexicon;
   const stacks = new Map<string, string[]>();
   for (const [k, v] of Object.entries(initialBindings)) {
     if (!FORBIDDEN_BINDING_KEYS.has(k)) {
@@ -224,7 +235,8 @@ export function expandBragiGrammar(
     const raw = Object.prototype.hasOwnProperty.call(grammar, key) ? grammar[key] : undefined;
     if (raw === undefined) {
       if (key.toLowerCase().startsWith('lex:')) {
-        const pool = getDefaultYggdrasilLexicon().queryLexicalPool(key.slice(4));
+        const lex = injectedLexicon ?? getDefaultYggdrasilLexicon();
+        const pool = lex.queryLexicalPool(key.slice(4));
         if (pool.length > 0) {
           return pickOption(key, pool);
         }
@@ -300,7 +312,7 @@ export function expandBragiGrammar(
             if (!usedSymbols.includes(rawKey)) usedSymbols.push(rawKey);
             const selected = resolveKey(rawKey);
             const expanded = expandText(selected, depth + 1);
-            out += applyModifiers(expanded, mods);
+            out += applyModifiers(expanded, mods, injectedLexicon);
             i = closeIdx + 1;
             continue;
           }
@@ -373,6 +385,7 @@ export interface GroundedSynthesisInput {
   branchScore?: number;
   grammar?: BragiGrammar;
   requireGrounding?: boolean;
+  lexicon?: YggdrasilLexicalGraph;
 }
 
 /**
@@ -415,7 +428,7 @@ export function synthesizeGroundedResponse(input: GroundedSynthesisInput): Bragi
     plan_chain: planChain,
     branch_id: input.branchId ?? 'canon',
     branch_score: String(input.branchScore ?? 100),
-  });
+  }, input.lexicon ? { lexicon: input.lexicon } : undefined);
 }
 
 /**
@@ -426,8 +439,9 @@ export function synthesizeGroundedResponse(input: GroundedSynthesisInput): Bragi
 export function buildYggdrasilBragiGrammar(options: {
   focusTerms?: readonly string[];
   extraRules?: BragiGrammar;
+  lexicon?: YggdrasilLexicalGraph;
 } = {}): BragiGrammar {
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   const allSynsets = lexicon.listSynsets().filter((s) => !s.id.endsWith('.part') && s.status !== 'tbd');
   const posBuckets: Record<LexicalPos, string[]> = {
     NOUN: [],
@@ -521,6 +535,7 @@ export interface ScoredSentenceInput {
   includeInterjection?: boolean;
   includeContrast?: boolean;
   maxClauses?: number;
+  lexicon?: YggdrasilLexicalGraph;
 }
 
 export interface ScoredSlotDecision {
@@ -586,10 +601,12 @@ function chooseDeterministicallyFromScored(
  * collocation, and antonym-negative decision engine used during parsing and classification.
  */
 export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSentenceResult {
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = input.lexicon ?? getDefaultYggdrasilLexicon();
   const seed = input.seed ?? 42;
   const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
-  const textacy = input.promptText?.trim() ? analyzeProseWithSaga(input.promptText) : undefined;
+  const textacy = input.promptText?.trim()
+    ? analyzeProseWithSaga(input.promptText, input.lexicon ? { lexicon: input.lexicon } : undefined)
+    : undefined;
   const focalNode = parsed?.document.nodes[0];
   const primaryEnt = textacy?.entities[0];
   const primaryTaxon = textacy?.taxonomicAssertions?.[0];
@@ -799,7 +816,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       limit: 6,
     });
     const pickedVerb = chooseDeterministicallyFromScored(verbCands, seed, 'clause_verb', tripleVerb || 'act');
-    const inflectedVerb = MODIFIERS.s(pickedVerb.chosen);
+    const inflectedVerb = MODIFIERS.s(pickedVerb.chosen, lexicon);
     recordDecision(
       'clause_verb',
       'VERB',
@@ -882,6 +899,7 @@ export interface MultiSentenceSynthesisInput {
   focalTitle?: string;
   maxSentences?: number;
   tbdQuestions?: readonly string[];
+  lexicon?: YggdrasilLexicalGraph;
 }
 
 export interface MultiSentenceSynthesisResult {
@@ -899,9 +917,11 @@ export interface MultiSentenceSynthesisResult {
  * and deterministic Tracery expansion into a multi-sentence grounded summary with zero hallucination.
  */
 export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInput): MultiSentenceSynthesisResult {
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = input.lexicon ?? getDefaultYggdrasilLexicon();
   const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
-  const textacyAnalysis = input.promptText?.trim() ? analyzeProseWithSaga(input.promptText) : undefined;
+  const textacyAnalysis = input.promptText?.trim()
+    ? analyzeProseWithSaga(input.promptText, input.lexicon ? { lexicon: input.lexicon } : undefined)
+    : undefined;
   const focalNode = parsed?.document.nodes[0];
 
   const candidateTerms: string[] = [];
@@ -956,6 +976,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
 
   const grammar = buildYggdrasilBragiGrammar({
     focusTerms: lexicalProfiles.map((p) => p.lemma),
+    ...(input.lexicon ? { lexicon: input.lexicon } : {}),
   });
   const seed = input.seed ?? 42;
   const sentences: string[] = [];
@@ -967,7 +988,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
     focus_category: focusCat,
     focus_hypernym: focusHypernym,
     focus_gloss: String(focusGloss),
-  });
+  }, input.lexicon ? { lexicon: input.lexicon } : undefined);
   sentences.push(s1.text);
   s1.usedSymbols.forEach((sym) => used.add(sym));
 
@@ -976,14 +997,14 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
       const s2 = expandBragiGrammar(grammar, 'idea_parts', `${seed}-parts`, {
         focus_term: focusLabel,
         focus_meronyms: meronymStr,
-      });
+      }, input.lexicon ? { lexicon: input.lexicon } : undefined);
       sentences.push(s2.text);
       s2.usedSymbols.forEach((sym) => used.add(sym));
     }
     if (relationDescriptions.length > 0) {
       const s3 = expandBragiGrammar(grammar, 'idea_relation', `${seed}-rel`, {
         relation_chain: relationDescriptions.join('; '),
-      });
+      }, input.lexicon ? { lexicon: input.lexicon } : undefined);
       sentences.push(s3.text);
       s3.usedSymbols.forEach((sym) => used.add(sym));
     }
@@ -999,6 +1020,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
           loreContextText: input.loreContextText,
           seed,
           maxClauses: 2,
+          ...(input.lexicon ? { lexicon: input.lexicon } : {}),
         })
       : undefined;
 
@@ -1062,9 +1084,9 @@ export interface SynthesizedClusterThesisResult {
  */
 export function synthesizeCognitiveThesisFromCluster(
   cluster: SynthesizedClusterThesisInput,
-  options: { seed?: string | number } = {},
+  options: { seed?: string | number; lexicon?: YggdrasilLexicalGraph } = {},
 ): SynthesizedClusterThesisResult {
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   const nodeA = cluster.focalNodes[0]?.title ?? 'Concept A';
   const nodeB = cluster.focalNodes[1]?.title ?? 'Concept B';
   const focusTerm = cluster.sharedAnchors[0] ?? nodeA;
@@ -1084,6 +1106,7 @@ export function synthesizeCognitiveThesisFromCluster(
     includeInterjection: false,
     includeContrast: cluster.kind === 'dialectical_tension',
     maxClauses: 2,
+    ...(options.lexicon ? { lexicon: options.lexicon } : {}),
   });
 
   const thesisStatement = `${cluster.proposedThesisSummary} ${scoredSentence.text}`.trim();

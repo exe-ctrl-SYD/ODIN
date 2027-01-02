@@ -726,14 +726,29 @@ interface SeedInit {
   sizeCategory?: LexicalSynsetNode['sizeCategory'];
 }
 
+/**
+ * Pure ASCII-only lowercase helper for synset IDs, SIGs, and code-dialect keys.
+ * Leaves non-ASCII characters (e.g. Turkish `İ` U+0130) untouched so locale-sensitive
+ * multi-code-unit expansion never causes bucket mismatches under `tr_TR.UTF-8`.
+ */
+export function toAsciiLower(value: string): string {
+  const s = String(value ?? '');
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : s[i];
+  }
+  return out;
+}
+
 function mkSeed(s: SeedInit): LexicalSynsetNode {
   return {
-    id: s.id.toLowerCase(),
+    id: toAsciiLower(s.id),
     lemma: normalizeToken(s.lemma),
     pos: s.pos,
     gloss: s.gloss,
     sig: s.sig.toUpperCase(),
-    hypernymId: s.hypernymId ? s.hypernymId.toLowerCase() : null,
+    hypernymId: s.hypernymId ? toAsciiLower(s.hypernymId) : null,
     hyponymIds: [],
     meronymPartIds: dedupeStrings(s.meronymPartIds ?? []),
     holonymIds: dedupeStrings(s.holonymIds ?? []),
@@ -2385,7 +2400,7 @@ export class YggdrasilLexicalGraph {
   }
 
   public peekSynset(id: string): Readonly<LexicalSynsetNode> | undefined {
-    const clean = String(id ?? '').trim().toLowerCase();
+    const clean = toAsciiLower(String(id ?? '').trim());
     return this.synsets.get(clean);
   }
 
@@ -2400,7 +2415,7 @@ export class YggdrasilLexicalGraph {
   }
 
   public getSynset(id: string): LexicalSynsetNode | undefined {
-    const clean = String(id ?? '').trim().toLowerCase();
+    const clean = toAsciiLower(String(id ?? '').trim());
     const found = this.synsets.get(clean);
     return found ? cloneSynset(found) : undefined;
   }
@@ -2442,7 +2457,7 @@ export class YggdrasilLexicalGraph {
   }
 
   private addRawSigEvidence(token: string, sig: string, weight: number, activeSigs: Set<string>): void {
-    const clean = token.trim().toLowerCase();
+    const clean = toAsciiLower(token.trim());
     if (clean.length < 2 || AFFINITY_STOPWORDS.has(clean)) return;
     if (!hasOwn(this.wordSigRawWeights, clean)) {
       this.wordSigRawWeights[clean] = Object.create(null) as Record<string, number>;
@@ -2499,7 +2514,7 @@ export class YggdrasilLexicalGraph {
       } else if (start !== -1) {
         const wLen = i - start;
         if (wLen >= 2 && wLen <= 24) {
-          onToken(text.slice(start, i).toLowerCase());
+          onToken(toAsciiLower(text.slice(start, i)));
         }
         start = -1;
       }
@@ -2703,17 +2718,17 @@ export class YggdrasilLexicalGraph {
     const negations = new Set<string>();
 
     const addForms = (target: Set<string>, s: LexicalSynsetNode) => {
-      const base = s.lemma.trim().toLowerCase();
+      const base = toAsciiLower(s.lemma.trim());
       if (base) target.add(base);
       for (const inf of s.inflections) {
-        const cleanInf = inf.trim().toLowerCase();
+        const cleanInf = toAsciiLower(inf.trim());
         if (cleanInf) target.add(cleanInf);
       }
     };
 
     for (const s of this.synsets.values()) {
       if (s.status === 'tbd' || ROOT_SYNSET_IDS.has(s.id) || this.isSyntheticStubNode(s)) continue;
-      const base = s.lemma.trim().toLowerCase();
+      const base = toAsciiLower(s.lemma.trim());
       if (s.pos === 'DET') {
         addForms(determiners, s);
       } else if (s.pos === 'PRON') {
@@ -4801,27 +4816,46 @@ export class YggdrasilLexicalGraph {
         targets.push(s.id);
       }
     }
+    const targetSet = new Set<string>(targets);
+    if (targetSet.size === 0) {
+      return { removedIds: [] };
+    }
+    const fallbackByTarget = new Map<string, string>();
     const removedIds: string[] = [];
     for (const tid of targets) {
       const target = this.synsets.get(tid);
       if (!target) continue;
-      this.synsets.delete(tid);
-      const fallbackParent =
-        target.hypernymId && this.synsets.has(target.hypernymId)
-          ? target.hypernymId
-          : defaultRootSynsetForPos(target.pos);
-      for (const s of this.synsets.values()) {
-        if (s.hypernymId === tid) s.hypernymId = fallbackParent;
-        if (s.meronymPartIds.includes(tid)) {
-          s.meronymPartIds = s.meronymPartIds.filter((pid) => pid !== tid);
-        }
-        if (s.holonymIds.includes(tid)) {
-          s.holonymIds = s.holonymIds.filter((hid) => hid !== tid);
-        }
+      // Walk up past any chained stub parents to find a surviving parent or POS root.
+      const seen = new Set<string>([tid]);
+      let curParent: string | null = target.hypernymId;
+      while (curParent && targetSet.has(curParent) && !seen.has(curParent)) {
+        seen.add(curParent);
+        curParent = this.synsets.get(curParent)?.hypernymId ?? null;
       }
+      const fallbackParent =
+        curParent && !targetSet.has(curParent) && this.synsets.has(curParent)
+          ? curParent
+          : defaultRootSynsetForPos(target.pos);
+      fallbackByTarget.set(tid, fallbackParent);
       removedIds.push(tid);
     }
-    if (removedIds.length > 0) this.rebuildIndices();
+    for (const tid of removedIds) {
+      this.synsets.delete(tid);
+    }
+    if (removedIds.length > 0) {
+      for (const s of this.synsets.values()) {
+        if (s.hypernymId && targetSet.has(s.hypernymId)) {
+          s.hypernymId = fallbackByTarget.get(s.hypernymId) ?? defaultRootSynsetForPos(s.pos);
+        }
+        if (s.meronymPartIds.length > 0 && s.meronymPartIds.some((pid) => targetSet.has(pid))) {
+          s.meronymPartIds = s.meronymPartIds.filter((pid) => !targetSet.has(pid));
+        }
+        if (s.holonymIds.length > 0 && s.holonymIds.some((hid) => targetSet.has(hid))) {
+          s.holonymIds = s.holonymIds.filter((hid) => !targetSet.has(hid));
+        }
+      }
+      this.rebuildIndices();
+    }
     return { removedIds };
   }
 
@@ -4829,7 +4863,7 @@ export class YggdrasilLexicalGraph {
    * Serializes any known word or synset into canonical LoreScript v5.0 `@CONCEPT` + typed directional edges.
    */
   public toLoreScript(wordOrSynsetId: string): string | null {
-    const raw = String(wordOrSynsetId ?? '').trim().toLowerCase();
+    const raw = toAsciiLower(String(wordOrSynsetId ?? '').trim());
     const clean = normalizeToken(wordOrSynsetId);
     const node = this.synsets.get(raw) ?? this.synsets.get(clean) ?? this.lookupSynsetsForWord(clean)[0];
     if (!node) return null;
@@ -4867,7 +4901,7 @@ export class YggdrasilLexicalGraph {
         skipped += 1;
         continue;
       }
-      const normId = raw.id.trim().toLowerCase();
+      const normId = toAsciiLower(raw.id.trim());
       if (!normId) {
         skipped += 1;
         continue;
@@ -4880,7 +4914,7 @@ export class YggdrasilLexicalGraph {
       const cloned = cloneSynset({ ...raw, id: normId });
       this.synsets.set(normId, cloned);
       if (cloned.hypernymId) {
-        const parent = this.synsets.get(cloned.hypernymId.toLowerCase());
+        const parent = this.synsets.get(toAsciiLower(cloned.hypernymId));
         if (parent && !parent.hyponymIds.includes(normId)) {
           parent.hyponymIds.push(normId);
         }
@@ -4908,7 +4942,8 @@ export class YggdrasilLexicalGraph {
     this.synsets.clear();
     for (const raw of snapshot.synsets) {
       if (!raw || typeof raw.id !== 'string' || typeof raw.lemma !== 'string') continue;
-      this.synsets.set(raw.id.toLowerCase(), cloneSynset({ ...raw, id: raw.id.toLowerCase() }));
+      const normId = toAsciiLower(raw.id);
+      this.synsets.set(normId, cloneSynset({ ...raw, id: normId }));
     }
     for (const seed of SEED_SYNSETS) {
       const existing = this.synsets.get(seed.id);
@@ -4929,13 +4964,22 @@ export class YggdrasilLexicalGraph {
   }
 }
 
-let DEFAULT_YGGDRASIL_LEXICON = new YggdrasilLexicalGraph();
+let DEFAULT_YGGDRASIL_LEXICON: YggdrasilLexicalGraph | null = null;
+
+export function isDefaultYggdrasilLexiconInitialized(): boolean {
+  return DEFAULT_YGGDRASIL_LEXICON !== null;
+}
 
 export function getDefaultYggdrasilLexicon(): YggdrasilLexicalGraph {
+  if (!DEFAULT_YGGDRASIL_LEXICON) {
+    DEFAULT_YGGDRASIL_LEXICON = new YggdrasilLexicalGraph();
+  }
   return DEFAULT_YGGDRASIL_LEXICON;
 }
 
 export function resetDefaultYggdrasilLexicon(snapshot?: YggdrasilLexiconSnapshot): YggdrasilLexicalGraph {
+  // Release previous graph reference first so V8 can reclaim it before allocating the replacement.
+  DEFAULT_YGGDRASIL_LEXICON = null;
   DEFAULT_YGGDRASIL_LEXICON = new YggdrasilLexicalGraph(snapshot);
   return DEFAULT_YGGDRASIL_LEXICON;
 }

@@ -1,7 +1,11 @@
 // @target: /packages/linguistics/src/geriFrekiIndex.ts [new file] | @lang: typescript | @theory: Information Retrieval & Quantized Vector Spaces
 // @intent: GeriFreki — Lightweight local semantic vector index using quantized Int8Array projections (offline char-3gram + Yggdrasil hypernym expansion) with optional loopback Ollama /api/embeddings upgrade.
 
-import { compareCodeUnit, getDefaultYggdrasilLexicon } from '@workspace/core';
+import {
+  compareCodeUnit,
+  getDefaultYggdrasilLexicon,
+  type YggdrasilLexicalGraph,
+} from '@workspace/core';
 import { isLoopbackEndpoint } from './localModelBridge';
 
 export const GERI_FREKI_CODENAME = 'GeriFreki';
@@ -24,6 +28,7 @@ interface IndexedEntry {
   neuralNormSq?: number;
   tokenIds: Uint32Array;
   titleTokenIds: Uint32Array;
+  viewScopeDigest?: string;
 }
 
 const MAX_ENTRY_TOKEN_IDS = 96;
@@ -107,65 +112,88 @@ function quantizeFloatToInt8(acc: Float32Array): { vector: Int8Array; normSq: nu
  * 3. Yggdrasil hypernym & synonym expansion (weight 1.8 — connects "poodle" -> "dog" -> "canine" -> "animal")
  */
 const VECTOR_SCRATCH_ACC = new Float32Array(GERI_FREKI_VECTOR_DIM);
+let inVectorBuild = false;
 
-export function buildGeriFrekiVector(text: string): {
+export interface BuildGeriFrekiVectorOptions {
+  readonly lexicon?: YggdrasilLexicalGraph;
+  readonly viewScopeDigest?: string;
+}
+
+export function buildGeriFrekiVector(
+  text: string,
+  options?: BuildGeriFrekiVectorOptions,
+): {
   vector: Int8Array;
   normSq: number;
   tokens: Set<string>;
+  viewScopeDigest?: string;
 } {
-  const acc = VECTOR_SCRATCH_ACC;
-  acc.fill(0);
-  const tokens = extractNormalizedTokens(text);
-  const tokenSet = new Set<string>(tokens);
-  const lexicon = getDefaultYggdrasilLexicon();
+  if (inVectorBuild) {
+    throw new Error('VECTOR_SCRATCH_REENTRANCY: buildGeriFrekiVector cannot be re-entered');
+  }
+  inVectorBuild = true;
+  try {
+    const acc = VECTOR_SCRATCH_ACC;
+    acc.fill(0);
+    const tokens = extractNormalizedTokens(text);
+    const tokenSet = new Set<string>(tokens);
+    const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
 
-  const addFeature = (feat: string, weight: number): void => {
-    const h = fnv1a32(feat);
-    const idx = h & (GERI_FREKI_VECTOR_DIM - 1);
-    const sign = (h & 0x100) === 0 ? 1 : -1;
-    acc[idx] += sign * weight;
-  };
+    const addFeature = (feat: string, weight: number): void => {
+      const h = fnv1a32(feat);
+      const idx = h & (GERI_FREKI_VECTOR_DIM - 1);
+      const sign = (h & 0x100) === 0 ? 1 : -1;
+      acc[idx] += sign * weight;
+    };
 
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    addFeature(`w:${tok}`, 3.0);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      addFeature(`w:${tok}`, 3.0);
 
-    // Simple plural/verb stem boost
-    if (tok.length > 4 && tok.endsWith('s')) {
-      addFeature(`w:${tok.slice(0, -1)}`, 1.8);
-    } else if (tok.length > 5 && tok.endsWith('ed')) {
-      addFeature(`w:${tok.slice(0, -2)}`, 1.8);
-    } else if (tok.length > 6 && tok.endsWith('ing')) {
-      addFeature(`w:${tok.slice(0, -3)}`, 1.8);
-    }
-
-    // Character 3-grams
-    if (tok.length >= 3) {
-      const padded = `^${tok}$`;
-      for (let j = 0; j <= padded.length - 3; j += 1) {
-        addFeature(`g:${padded.slice(j, j + 3)}`, 1.0);
+      // Simple plural/verb stem boost
+      if (tok.length > 4 && tok.endsWith('s')) {
+        addFeature(`w:${tok.slice(0, -1)}`, 1.8);
+      } else if (tok.length > 5 && tok.endsWith('ed')) {
+        addFeature(`w:${tok.slice(0, -2)}`, 1.8);
+      } else if (tok.length > 6 && tok.endsWith('ing')) {
+        addFeature(`w:${tok.slice(0, -3)}`, 1.8);
       }
-    }
 
-    // Yggdrasil hypernym + synonym expansion (bridges lexical synonyms offline)
-    const resolved = lexicon.resolveInheritedSigAndTags(tok);
-    if (resolved) {
-      const lineageParts = typeof resolved.phylum === 'string' && resolved.phylum.length > 0
-        ? resolved.phylum.split('.')
-        : [];
-      const extraTags = Array.isArray(resolved.inheritedTags) ? resolved.inheritedTags : [];
-      for (const ancestor of [...lineageParts, ...extraTags].slice(0, 8)) {
-        const cleanAnc = String(ancestor).trim().toLowerCase();
-        if (cleanAnc.length >= 2) {
-          tokenSet.add(cleanAnc);
-          addFeature(`y:${cleanAnc}`, 1.8);
+      // Character 3-grams
+      if (tok.length >= 3) {
+        const padded = `^${tok}$`;
+        for (let j = 0; j <= padded.length - 3; j += 1) {
+          addFeature(`g:${padded.slice(j, j + 3)}`, 1.0);
+        }
+      }
+
+      // Yggdrasil hypernym + synonym expansion (bridges lexical synonyms offline)
+      const resolved = lexicon.resolveInheritedSigAndTags(tok);
+      if (resolved) {
+        const lineageParts = typeof resolved.phylum === 'string' && resolved.phylum.length > 0
+          ? resolved.phylum.split('.')
+          : [];
+        const extraTags = Array.isArray(resolved.inheritedTags) ? resolved.inheritedTags : [];
+        for (const ancestor of [...lineageParts, ...extraTags].slice(0, 8)) {
+          const cleanAnc = String(ancestor).trim().toLowerCase();
+          if (cleanAnc.length >= 2) {
+            tokenSet.add(cleanAnc);
+            addFeature(`y:${cleanAnc}`, 1.8);
+          }
         }
       }
     }
-  }
 
-  const { vector, normSq } = quantizeFloatToInt8(acc);
-  return { vector, normSq, tokens: tokenSet };
+    const { vector, normSq } = quantizeFloatToInt8(acc);
+    return {
+      vector,
+      normSq,
+      tokens: tokenSet,
+      ...(options?.viewScopeDigest ? { viewScopeDigest: options.viewScopeDigest } : {}),
+    };
+  } finally {
+    inVectorBuild = false;
+  }
 }
 
 /**
@@ -214,6 +242,13 @@ export async function embedViaLoopback(
 export interface GeriFrekiUpsertOptions {
   aliases?: readonly string[];
   relations?: readonly string[];
+  lexicon?: YggdrasilLexicalGraph;
+  viewScopeDigest?: string;
+}
+
+export interface GeriFrekiIndexOptions {
+  readonly lexicon?: YggdrasilLexicalGraph;
+  readonly viewScopeDigest?: string;
 }
 
 export class GeriFrekiIndex {
@@ -221,6 +256,13 @@ export class GeriFrekiIndex {
   private readonly tokenToId = new Map<string, number>();
   private readonly idToToken: string[] = [];
   private readonly docFreqById: number[] = [];
+  private readonly lexicon?: YggdrasilLexicalGraph;
+  private readonly viewScopeDigest?: string;
+
+  constructor(options?: GeriFrekiIndexOptions) {
+    this.lexicon = options?.lexicon;
+    this.viewScopeDigest = options?.viewScopeDigest;
+  }
 
   public get size(): number {
     return this.entries.size;
@@ -296,13 +338,26 @@ export class GeriFrekiIndex {
     const aliasText = aliases.join(' ');
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
-    const { vector, normSq, tokens } = buildGeriFrekiVector(combined);
+    const effLex = extra?.lexicon ?? this.lexicon;
+    const effDigest = extra?.viewScopeDigest ?? this.viewScopeDigest;
+    const { vector, normSq, tokens } = buildGeriFrekiVector(combined, {
+      ...(effLex ? { lexicon: effLex } : {}),
+      ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+    });
     const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
     const tokenIds = this.packTokenIds(tokens, MAX_ENTRY_TOKEN_IDS);
     const prev = this.entries.get(nuid);
     if (prev) this.decrementDocFreq(prev);
     this.incrementDocFreq(tokenIds);
-    this.entries.set(nuid, { nuid, title, vector, normSq, tokenIds, titleTokenIds });
+    this.entries.set(nuid, {
+      nuid,
+      title,
+      vector,
+      normSq,
+      tokenIds,
+      titleTokenIds,
+      ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+    });
   }
 
   public async upsertWithOptionalLoopback(
@@ -318,7 +373,12 @@ export class GeriFrekiIndex {
     const aliasText = aliases.join(' ');
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
-    const offline = buildGeriFrekiVector(combined);
+    const effLex = extra?.lexicon ?? this.lexicon;
+    const effDigest = extra?.viewScopeDigest ?? this.viewScopeDigest;
+    const offline = buildGeriFrekiVector(combined, {
+      ...(effLex ? { lexicon: effLex } : {}),
+      ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+    });
     const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
     const tokenIds = this.packTokenIds(offline.tokens, MAX_ENTRY_TOKEN_IDS);
     const prev = this.entries.get(nuid);
@@ -336,6 +396,7 @@ export class GeriFrekiIndex {
           neuralNormSq: emb.normSq,
           tokenIds,
           titleTokenIds,
+          ...(effDigest ? { viewScopeDigest: effDigest } : {}),
         });
         return 'loopback-embedding';
       }
@@ -347,6 +408,7 @@ export class GeriFrekiIndex {
       normSq: offline.normSq,
       tokenIds,
       titleTokenIds,
+      ...(effDigest ? { viewScopeDigest: effDigest } : {}),
     });
     return 'offline-quantized';
   }
@@ -393,9 +455,18 @@ export class GeriFrekiIndex {
     return blended.slice(0, topK);
   }
 
-  public search(query: string, topK = 5): GeriFrekiSearchHit[] {
+  public search(
+    query: string,
+    topK = 5,
+    options?: BuildGeriFrekiVectorOptions,
+  ): GeriFrekiSearchHit[] {
     if (this.entries.size === 0 || !query.trim()) return [];
-    const q = buildGeriFrekiVector(query);
+    const effLex = options?.lexicon ?? this.lexicon;
+    const effDigest = options?.viewScopeDigest ?? this.viewScopeDigest;
+    const q = buildGeriFrekiVector(query, {
+      ...(effLex ? { lexicon: effLex } : {}),
+      ...(effDigest ? { viewScopeDigest: effDigest } : {}),
+    });
     if (q.normSq === 0) return [];
     const qNorm = Math.sqrt(q.normSq);
     const docCount = Math.max(1, this.entries.size);
