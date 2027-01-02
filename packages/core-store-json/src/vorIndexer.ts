@@ -10,15 +10,24 @@ import {
   FactArena,
   FactKind,
   FactVisibilityCode,
+  LexicalOverlayView,
   compareCodeUnit,
   createEngine,
   defaultPermsForBoundaryState,
+  isContainerBoundaryVisibleToObserver,
   listPantheonOrganAliases,
   matchPantheonEntryToModulePaths,
   PANTHEON_MANIFEST,
+  toAsciiLower as coreToAsciiLower,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreNodeBoundary,
+  type FieldVisibility,
+  type LexicalOverlayLayer,
+  type LexicalRegisterPolarity,
+  type LexicalSynsetNode,
   type LoreEngineInstance,
+  type YggdrasilLexicalGraph,
 } from '@workspace/core';
 export const VOR_CODENAME = 'Vor';
 export type AstSymbolKind = 'function' | 'class' | 'interface' | 'type' | 'enum' | 'const' | 'test';
@@ -3980,5 +3989,254 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     symbols,
     arena,
     engine,
+  };
+}
+
+export const DEFAULT_CODE_DIALECT_OVERLAY_MAX_SYMBOLS = 512 as const;
+
+export interface CodeDialectFrameOverlayOptions {
+  readonly baseLexicon: YggdrasilLexicalGraph;
+  readonly containerId?: string;
+  readonly boundary?: CoreNodeBoundary;
+  readonly observerClearance?: FieldVisibility;
+  readonly parentLayers?: readonly LexicalOverlayLayer[];
+  readonly cards?: readonly CoreCardRecord[];
+  readonly files?: readonly SourceFileAstSummary[];
+  readonly maxSymbols?: number;
+}
+
+export interface CodeDialectFrameOverlayResult {
+  readonly overlay: LexicalOverlayView;
+  readonly containerId: string;
+  readonly projectedCount: number;
+  readonly truncatedByCap: boolean;
+  readonly frameIds: readonly string[];
+}
+
+function normalizeCodeDialectToken(raw: string): string {
+  const lowered = coreToAsciiLower(String(raw ?? '').trim());
+  return lowered.replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64);
+}
+
+function inferArityFromSignature(sigText: string | undefined, explicitArity: unknown): 0 | 1 | 2 | 3 {
+  if (typeof explicitArity === 'number' && Number.isFinite(explicitArity)) {
+    const n = Math.trunc(explicitArity);
+    return (n <= 0 ? 0 : n === 1 ? 1 : n === 2 ? 2 : 3);
+  }
+  if (!sigText) return 0;
+  const open = sigText.indexOf('(');
+  const close = sigText.indexOf(')', open + 1);
+  if (open < 0 || close <= open + 1) return 0;
+  const inner = sigText.slice(open + 1, close).trim();
+  if (!inner) return 0;
+  const count = inner.split(',').filter((p) => p.trim().length > 0).length;
+  return (count <= 0 ? 0 : count === 1 ? 1 : count === 2 ? 2 : 3);
+}
+
+function inferCodeRegisterPolarity(input: {
+  readonly kind: string;
+  readonly exported: boolean;
+  readonly isStatic?: boolean;
+  readonly tags?: readonly string[];
+}): LexicalRegisterPolarity {
+  const tagSet = new Set((input.tags ?? []).map((t) => coreToAsciiLower(t)));
+  if (tagSet.has('deprecated') || tagSet.has('legacy')) {
+    return { register: 'archaic', intensityMilli: -300 };
+  }
+  if (input.kind === 'test' || tagSet.has('test')) {
+    return { register: 'colloquial', intensityMilli: 0 };
+  }
+  if (input.exported) {
+    return { register: 'formal', intensityMilli: 500 };
+  }
+  if (input.isStatic || tagSet.has('internal')) {
+    return { register: 'technical', intensityMilli: 250 };
+  }
+  return { register: 'technical', intensityMilli: 200 };
+}
+
+function toStringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map((v) => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value.split(',').map((v) => v.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * Projects extracted code symbol/card metadata into a strictly read-only `LexicalOverlayView`
+ * layer scoped by container clearance. Never mutates `baseLexicon` (prose base spine).
+ */
+export function projectCodeDialectFrameOverlay(
+  options: CodeDialectFrameOverlayOptions,
+): CodeDialectFrameOverlayResult {
+  const containerId = options.containerId ?? 'code-dialect:default';
+  const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+  const overlay = new LexicalOverlayView(options.baseLexicon, {
+    observerClearance,
+    containerId,
+    ...(options.boundary ? { boundary: options.boundary } : {}),
+    ...(options.parentLayers ? { parentLayers: options.parentLayers } : {}),
+  });
+
+  if (!isContainerBoundaryVisibleToObserver(options.boundary, observerClearance)) {
+    return { overlay, containerId, projectedCount: 0, truncatedByCap: false, frameIds: [] };
+  }
+
+  const maxSymbols = Math.max(
+    1,
+    Math.min(2048, Math.trunc(options.maxSymbols ?? DEFAULT_CODE_DIALECT_OVERLAY_MAX_SYMBOLS)),
+  );
+  const candidates: Array<{ sortKey: string; node: LexicalSynsetNode }> = [];
+  const seenIds = new Set<string>();
+
+  const pushNode = (node: LexicalSynsetNode, sortKey: string): void => {
+    if (seenIds.has(node.id)) return;
+    seenIds.add(node.id);
+    candidates.push({ sortKey, node });
+  };
+
+  for (const card of options.cards ?? []) {
+    if (!card || card.deleted) continue;
+    if (!isContainerBoundaryVisibleToObserver(card.boundary, observerClearance)) continue;
+    const fields = card.fields ?? {};
+    const symbolName =
+      typeof fields.symbol_name === 'string' && fields.symbol_name.trim()
+        ? fields.symbol_name.trim()
+        : card.title;
+    const normLemma = normalizeCodeDialectToken(symbolName);
+    if (!normLemma) continue;
+    const symbolKind = typeof fields.symbol_kind === 'string' ? coreToAsciiLower(fields.symbol_kind) : 'const';
+    const isVerb = symbolKind === 'function' || symbolKind === 'method' || symbolKind === 'test';
+    const pos: LexicalSynsetNode['pos'] = isVerb ? 'VERB' : 'NOUN';
+    const posChar = isVerb ? 'v' : 'n';
+    const id = `code:${normLemma}.${posChar}.01`;
+
+    const callsList = toStringList(fields.calls_preview);
+    const invariantsList = [
+      ...toStringList(fields.invariants),
+      ...toStringList(fields.entails),
+      ...toStringList(fields.causes),
+      ...toStringList(fields.config_guards),
+    ];
+    const preconditions = toStringList(fields.preconditions);
+    const effects = toStringList(fields.effects);
+    const wrapsRaw = typeof fields.wraps === 'string'
+      ? fields.wraps.trim()
+      : typeof fields.derives_from === 'string'
+        ? fields.derives_from.trim()
+        : '';
+    const exported = fields.exported === true || fields.visibility === 'public';
+    const arity = inferArityFromSignature(
+      typeof fields.signature === 'string' ? fields.signature : undefined,
+      fields.arity,
+    );
+    const registerPolarity = inferCodeRegisterPolarity({
+      kind: symbolKind,
+      exported,
+      isStatic: fields.visibility === 'static',
+      tags: card.tags,
+    });
+    const uniqueInvariants = Array.from(new Set(invariantsList.map((x) => coreToAsciiLower(x)).filter(Boolean))).sort(compareCodeUnit);
+    const tropRef = callsList.length > 0 ? normalizeCodeDialectToken(callsList[0]) : '';
+    const derivesBase = wrapsRaw ? normalizeCodeDialectToken(wrapsRaw) : '';
+
+    pushNode(
+      {
+        id,
+        lemma: normLemma,
+        pos,
+        gloss: typeof fields.summary === 'string' && fields.summary.trim()
+          ? fields.summary.trim().slice(0, 200)
+          : `Code-dialect ${symbolKind} frame for ${symbolName}.`,
+        sig: String(card.sig || 'TEC').toUpperCase(),
+        hypernymId: isVerb ? 'act.v.01' : 'entity.n.01',
+        hyponymIds: [],
+        meronymPartIds: [],
+        holonymIds: [],
+        synonyms: [],
+        antonyms: [],
+        inflections: [],
+        tags: ['code-dialect', symbolKind, ...(exported ? ['exported'] : ['internal'])],
+        contextCueTags: callsList.slice(0, 6).map((c) => normalizeCodeDialectToken(c)).filter(Boolean),
+        arity,
+        ...(preconditions.length > 0 ? { preconditions: preconditions.slice(0, 8) } : {}),
+        ...(effects.length > 0 ? { effects: effects.slice(0, 8) } : {}),
+        ...(tropRef ? { troponymOf: `code:${tropRef}.v.01` } : {}),
+        ...(uniqueInvariants.length > 0 ? { entails: uniqueInvariants.slice(0, 6), causes: uniqueInvariants.slice(0, 6) } : {}),
+        ...(derivesBase ? { derivesFrom: { baseId: `code:${derivesBase}.${posChar}.01`, affixRuleId: 'adapter' } } : {}),
+        registerPolarity,
+        status: 'provisional',
+        provenance: `vor:${containerId}`,
+      },
+      id,
+    );
+  }
+
+  for (const file of options.files ?? []) {
+    if (!file) continue;
+    for (const sym of file.symbols ?? []) {
+      const normLemma = normalizeCodeDialectToken(sym.qualifiedName ?? sym.name);
+      if (!normLemma) continue;
+      const isVerb = sym.kind === 'function' || sym.kind === 'test';
+      const pos: LexicalSynsetNode['pos'] = isVerb ? 'VERB' : 'NOUN';
+      const posChar = isVerb ? 'v' : 'n';
+      const id = `code:${normLemma}.${posChar}.01`;
+      const arity = inferArityFromSignature(sym.signature, undefined);
+      const tropRef = sym.calls.length > 0 ? normalizeCodeDialectToken(sym.calls[0]) : '';
+      const guards = (sym.configGuards ?? []).map((g) => coreToAsciiLower(g)).filter(Boolean).sort(compareCodeUnit);
+      const ops = (sym.opsCalls ?? []).map((o) => normalizeCodeDialectToken(o)).filter(Boolean);
+      const baseRef = sym.bases && sym.bases.length > 0 ? normalizeCodeDialectToken(sym.bases[0]) : '';
+      const registerPolarity = inferCodeRegisterPolarity({
+        kind: sym.kind,
+        exported: sym.exported,
+        isStatic: sym.isStatic,
+      });
+
+      pushNode(
+        {
+          id,
+          lemma: normLemma,
+          pos,
+          gloss: (sym.docSummary ?? `Code-dialect ${sym.kind} frame at ${sym.span}.`).slice(0, 200),
+          sig: 'TEC',
+          hypernymId: isVerb ? 'act.v.01' : 'entity.n.01',
+          hyponymIds: [],
+          meronymPartIds: [],
+          holonymIds: [],
+          synonyms: [],
+          antonyms: [],
+          inflections: [],
+          tags: ['code-dialect', sym.kind, ...(sym.exported ? ['exported'] : ['internal'])],
+          contextCueTags: sym.calls.slice(0, 6).map((c) => normalizeCodeDialectToken(c)).filter(Boolean),
+          arity,
+          ...(guards.length > 0 ? { preconditions: guards.slice(0, 8), entails: guards.slice(0, 6), causes: guards.slice(0, 6) } : {}),
+          ...(ops.length > 0 ? { effects: ops.slice(0, 8) } : {}),
+          ...(tropRef ? { troponymOf: `code:${tropRef}.v.01` } : {}),
+          ...(baseRef ? { derivesFrom: { baseId: `code:${baseRef}.${posChar}.01`, affixRuleId: 'extends' } } : {}),
+          registerPolarity,
+          status: 'provisional',
+          provenance: `vor:${file.relPath}`,
+        },
+        id,
+      );
+    }
+  }
+
+  candidates.sort((a, b) => compareCodeUnit(a.sortKey, b.sortKey));
+  const truncatedByCap = candidates.length > maxSymbols;
+  const kept = truncatedByCap ? candidates.slice(0, maxSymbols) : candidates;
+  const nodes = kept.map((c) => c.node);
+  if (nodes.length > 0) {
+    overlay.registerSynsetOverlay(nodes, { overwriteExisting: false });
+  }
+  return {
+    overlay,
+    containerId,
+    projectedCount: nodes.length,
+    truncatedByCap,
+    frameIds: nodes.map((n) => n.id),
   };
 }
