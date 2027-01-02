@@ -7,6 +7,7 @@ import {
   buildDirectedGraphIndex,
   classifyEntitySig,
   defaultRootSynsetForPos,
+  deriveWriteBoundarySourceFamilyId,
   evaluateColibriGuardrails,
   executeLoreGraphQuery,
   extractGraphWalkPromptParts,
@@ -2889,6 +2890,12 @@ export async function learnUnknownConceptLoop(
       ? termSigCls.sig
       : undefined;
 
+  const proposalActorKind = mode === 'loopback-slm' ? 'loopback-slm' as const : 'user' as const;
+  const proposalSourceFamilyId = deriveWriteBoundarySourceFamilyId({
+    actorKind: proposalActorKind,
+    containerId: 'lexicon:default',
+    modelOrAuthorTag: telemModel || (mode === 'loopback-slm' ? 'loopback-slm' : 'manual'),
+  });
   const proposal = {
     lemma: term,
     pos,
@@ -2897,6 +2904,7 @@ export async function learnUnknownConceptLoop(
     hypernymId: parentSynsetId,
     meronymParts: cleanMeronyms,
     synonyms: cleanSynonyms,
+    tags: [proposalSourceFamilyId],
     materializeMeronymStubs: false,
     overwrite: Boolean(options.forceRefresh),
     actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
@@ -3353,13 +3361,18 @@ export async function learnCompoundConceptLoop(
       quantizeUnitScoreToMilliInt(parentCls.confidence) >= 720 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
         ? parentCls.sig
         : undefined;
+    const parentSourceFamilyId = deriveWriteBoundarySourceFamilyId({
+      actorKind: mode === 'loopback-slm' ? 'loopback-slm' : 'user',
+      containerId: 'lexicon:compound',
+      modelOrAuthorTag: mode === 'loopback-slm' ? 'loopback-slm' : 'manual',
+    });
     const parentCommit = lexicon.commitLexicalProposal({
       lemma: cleanHypernym,
       pos: 'NOUN',
       gloss: `Taxonomic category containing concepts such as ${phrase}.`,
       ...(parentSig ? { sig: parentSig } : {}),
       hypernymId: rootFallback,
-      tags: ['auto-hypernym'],
+      tags: ['auto-hypernym', parentSourceFamilyId],
       materializeMeronymStubs: false,
       actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
       rationale: `Auto-bootstrapped parent hypernym for compound "${phrase}"`,
@@ -3395,6 +3408,11 @@ export async function learnCompoundConceptLoop(
   }
   const meronymComponents = parts.filter((p) => !hypernymChainLemmas.has(p));
 
+  const compoundSourceFamilyId = deriveWriteBoundarySourceFamilyId({
+    actorKind: mode === 'loopback-slm' ? 'loopback-slm' : 'user',
+    containerId: 'lexicon:compound',
+    modelOrAuthorTag: mode === 'loopback-slm' ? 'loopback-slm' : 'manual',
+  });
   const commitRes = lexicon.commitLexicalProposal({
     lemma,
     pos: 'NOUN',
@@ -3403,7 +3421,7 @@ export async function learnCompoundConceptLoop(
     hypernymId: parentSynsetId,
     meronymParts: meronymComponents,
     synonyms: cleanSynonyms,
-    tags: ['compound-concept', 'contextacy', ...parts],
+    tags: ['compound-concept', 'contextacy', compoundSourceFamilyId, ...parts],
     materializeMeronymStubs: false,
     overwrite: Boolean(options.forceRefresh),
     actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',

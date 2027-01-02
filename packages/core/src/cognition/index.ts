@@ -26,6 +26,7 @@ export * from './workingDesk';
 export * from './conceptHabitOverlay';
 export * from './runeDescent';
 export * from './yggdrasilLexicalGraph';
+export * from './lexicalCreditLedger';
 export * from './canonReconciler';
 export * from './cognitiveIdeaSynthesizer';
 export * from './sleepCycle';
