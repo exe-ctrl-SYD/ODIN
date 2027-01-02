@@ -1150,6 +1150,7 @@ export interface VorLanguageExtractor {
     specifier: string,
     fileNuidByPath: ReadonlyMap<string, string>,
     ctx: VorRepoContext,
+    importedNames?: readonly string[],
   ): string | readonly string[] | null;
 }
 
@@ -3562,7 +3563,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     for (const imp of file.imports) {
       const resolvedRaw = extractor.resolveImport
-        ? extractor.resolveImport(file.relPath, imp.specifier, fileNuidByPath, repoCtx)
+        ? extractor.resolveImport(file.relPath, imp.specifier, fileNuidByPath, repoCtx, imp.importedNames)
         : resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
       if (!resolvedRaw) continue;
       if (Array.isArray(resolvedRaw)) {
