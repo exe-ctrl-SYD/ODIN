@@ -309,7 +309,9 @@ export interface EpisodicMemoryRecord {
   subjectNuid?: string;
   summary: string;
   salience: number;
+  baseSalienceMilli?: number;
   tick: number;
+  lastDecayTick?: number;
   actorId: string;
   modelId?: string;
   sourceFacts: string[];
